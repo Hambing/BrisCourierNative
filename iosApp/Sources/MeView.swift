@@ -1,130 +1,303 @@
 import SwiftUI
-import Shared
-
-private enum ConfirmAction: Identifiable {
-    case logout
-    case reset
-
-    var id: String {
-        switch self {
-        case .logout: return "logout"
-        case .reset: return "reset"
-        }
-    }
-}
+import UIKit
 
 struct MeView: View {
     @EnvironmentObject var model: AppModel
-    @State private var confirm: ConfirmAction? = nil
+    @State private var showHome = false
+    @State private var showWhatsApp = false
+    @State private var showRecords = false
+    @State private var showLogoutConfirm = false
+    @State private var showResetConfirm = false
 
     var body: some View {
-        ZStack {
-            Color.brandBg.ignoresSafeArea()
+        let p = model.p
+        VStack(spacing: 0) {
+            HStack {
+                Text(tr("我的", "我的", "Me"))
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(p.text)
+                Spacer()
+                Text(tr("版本 \(model.appVersion)", "版本 \(model.appVersion)", "v\(model.appVersion)"))
+                    .font(.system(size: 11))
+                    .foregroundColor(p.sub)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("我的")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.top, 14)
-
-                    if let b = model.banner {
-                        BannerView(text: b)
-                    }
-
-                    VStack(spacing: 0) {
-                        infoRow("花名", model.riderName.isEmpty ? "-" : model.riderName, .brandAccent)
-                        divider
-                        infoRow("站点", model.site.map { "\($0.label)" } ?? "-", .white)
-                        divider
-                        infoRow("站点地址", model.site?.baseUrl ?? "-", .textSub)
-                        divider
-                        infoRow("在线状态", model.dutyOn ? "在线" : "离线", model.dutyOn ? .brandGreen : .textSub)
-                        divider
-                        infoRow("固定账号", model.account.isEmpty ? "-" : model.account, .white)
-                        divider
-                        infoRow("设备标识", String(model.deviceToken.prefix(8)) + "…", .textSub)
-                        divider
-                        infoRow("本机 Cookie", "\(model.client.cookieCount) 字节", .textSub)
-                        divider
-                        infoRow("版本", "\(model.appVersion) 原生 iOS", .textSub)
-                        divider
-                        infoRow("任务数", "\(model.bundle?.orders.count ?? 0)", .white)
-                    }
-                    .card()
-
-                    Button(action: {
-                        Task { @MainActor in await model.refreshBundle() }
-                    }) {
-                        Text("刷新任务")
-                    }
-                    .buttonStyle(PrimaryButtonStyle(color: .brandBlue))
-                    .disabled(model.busy)
-
-                    Button(action: { confirm = .logout }) {
-                        Text("退出当前花名")
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-
-                    Button(action: { confirm = .reset }) {
-                        Text("清除本机身份并重新申请授权")
-                            .foregroundColor(.brandRed)
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-
-                    Button(action: {
-                        model.backToSites()
-                    }) {
-                        Text("切换站点")
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-
-                    Text("切换站点会回到站点选择页；同一站点重新打开会复用本机授权与登录状态。")
-                        .font(.system(size: 12))
-                        .foregroundColor(.textSub)
+                VStack(alignment: .leading, spacing: 12) {
+                    DutyCard()
+                    infoCard
+                    locationCard
+                    notifyCard
+                    homeCard
+                    appearanceCard
+                    identityCard
+                    toolsCard
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 14)
                 .padding(.bottom, 30)
             }
         }
-        .alert(item: $confirm) { action in
-            switch action {
-            case .logout:
-                return Alert(
-                    title: Text("退出当前花名"),
-                    message: Text("退出后需要重新登录或重新申请花名授权。"),
-                    primaryButton: .destructive(Text("退出")) {
-                        Task { @MainActor in await model.logoutCourier() }
-                    },
-                    secondaryButton: .cancel(Text("取消"))
-                )
-            case .reset:
-                return Alert(
-                    title: Text("清除本机身份"),
-                    message: Text("将清除本机网关与登录状态并重新申请花名授权，确定继续？"),
-                    primaryButton: .destructive(Text("清除")) {
-                        Task { @MainActor in await model.resetIdentity() }
-                    },
-                    secondaryButton: .cancel(Text("取消"))
-                )
+        .toastHost()
+        .sheet(isPresented: $showHome) { HomePickerView().environmentObject(model) }
+        .sheet(isPresented: $showWhatsApp) { WhatsAppView().environmentObject(model) }
+        .sheet(isPresented: $showRecords) { ArrivalRecListView().environmentObject(model) }
+        .alert(tr("退出登录？", "登出？", "Sign out?"), isPresented: $showLogoutConfirm) {
+            Button(tr("退出登录", "登出", "Sign out"), role: .destructive) {
+                Task { await model.logout() }
+            }
+            Button(tr("取消", "取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(tr("退出后回到花名选择页；定位共享会停止。", "登出後回到花名選擇頁；定位共享會停止。", "You will return to the name selection page and location sharing stops."))
+        }
+        .alert(tr("重置身份？", "重設身分？", "Reset identity?"), isPresented: $showResetConfirm) {
+            Button(tr("重置身份", "重設身分", "Reset"), role: .destructive) {
+                Task { await model.resetIdentity() }
+            }
+            Button(tr("取消", "取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(tr("将清除本机登录状态并回到花名页，需要重新自拍核实。", "將清除本機登入狀態並回到花名頁，需要重新自拍核實。", "Clears this device's session and returns to choose a name again with selfie verification."))
+        }
+    }
+
+    // MARK: - 我的信息
+
+    private var infoCard: some View {
+        let p = model.p
+        let b = model.bundle
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(tr("我的信息", "我的資訊", "My info"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+            infoRow(tr("代号", "代號", "Name"), model.riderName.isEmpty ? "—" : model.riderName)
+            if b?.isFixed != true {
+                infoRow(tr("账号", "帳號", "Account"), model.account.isEmpty ? tr("流动脚夫", "流動腳夫", "Ad-hoc courier") : model.account)
+            } else {
+                infoRow(tr("类型", "類型", "Type"), tr("固定脚夫", "固定腳夫", "Fixed courier"))
+            }
+            infoRow(tr("今日完成", "今日完成", "Completed today"), "\(b?.todayDeliveredCount ?? 0)")
+            infoRow(tr("今日签收照片", "今日簽收照片", "Signed photos today"), "\(b?.todaySignedPhotoCount ?? 0)")
+            infoRow(tr("待补照片包裹", "待補照片包裹", "Packages needing photos"), "\(b?.missingPhotoPackageCount ?? 0)")
+            if model.proofQueueCount > 0 || model.undeliveredQueueCount > 0 {
+                infoRow(tr("待同步队列", "待同步佇列", "Pending sync"), tr("凭证 \(model.proofQueueCount) · 暂缓 \(model.undeliveredQueueCount)", "憑證 \(model.proofQueueCount) · 暫緩 \(model.undeliveredQueueCount)", "Proof \(model.proofQueueCount) · Deferred \(model.undeliveredQueueCount)"))
             }
         }
+        .card(p)
     }
 
-    private var divider: some View {
-        Divider().background(Color.cardLine)
-    }
-
-    private func infoRow(_ title: String, _ value: String, _ color: Color) -> some View {
-        HStack(alignment: .top) {
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundColor(.textSub)
+    private func infoRow(_ k: String, _ v: String) -> some View {
+        let p = model.p
+        return HStack {
+            Text(k).font(.system(size: 13)).foregroundColor(p.sub)
             Spacer()
-            Text(value)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(color)
-                .multilineTextAlignment(.trailing)
+            Text(v).font(.system(size: 13, weight: .medium)).foregroundColor(p.text)
         }
-        .padding(.vertical, 10)
+    }
+
+    // MARK: - 位置共享（C4）
+
+    private var locationCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(tr("位置共享", "位置共享", "Location sharing"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(p.text)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { model.locationSharing },
+                    set: { model.setLocationSharing($0) }
+                ))
+                .labelsHidden()
+                .tint(p.green)
+            }
+            Text(tr("开启后立即上报一次，并在应用切到后台时继续按定位变化上报（系统会请求“始终允许”定位权限）；关闭即停止。",
+                    "開啟後立即上報一次，並在應用切到背景時繼續按定位變化上報（系統會請求「永遠允許」定位權限）；關閉即停止。",
+                    "When on, location is reported now and continues in the background (iOS asks for Always permission). Turn off to stop."))
+                .font(.system(size: 12))
+                .foregroundColor(p.sub)
+                .lineSpacing(2)
+            HStack(spacing: 8) {
+                Pill(text: model.hasLocationFix ? tr("已有定位", "已有定位", "GPS ready") : tr("等待定位", "等待定位", "Waiting for GPS"), color: model.hasLocationFix ? p.green : p.sub)
+                if model.locationPointsQueued > 0 {
+                    Pill(text: tr("待上报 \(model.locationPointsQueued) 点", "待上報 \(model.locationPointsQueued) 點", "\(model.locationPointsQueued) queued"), color: p.blue)
+                }
+                if model.locationAuthDenied {
+                    Button {
+                        if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }
+                    } label: {
+                        Text(tr("去设置开启定位", "去設定開啟定位", "Open Settings"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(p.red)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .card(p)
+    }
+
+    // MARK: - 新订单提醒（D2）
+
+    private var notifyCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(tr("新订单提醒", "新訂單提醒", "New order alerts"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(p.text)
+                Spacer()
+                Pill(text: model.notificationsAuthorized ? tr("已授权", "已授權", "Allowed") : tr("未授权", "未授權", "Not allowed"), color: model.notificationsAuthorized ? p.green : p.red)
+            }
+            Text(tr("有新派单时发送系统通知，并响铃 + 振动。", "有新派單時發送系統通知，並響鈴 + 振動。", "Sends a system notification with ring and vibration for new orders."))
+                .font(.system(size: 12))
+                .foregroundColor(p.sub)
+            HStack(spacing: 8) {
+                if !model.notificationsAuthorized {
+                    ActionBtn(title: tr("开启通知", "開啟通知", "Enable"), color: p.accent, filled: true) {
+                        model.requestNotifications()
+                    }
+                    Button {
+                        if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }
+                    } label: {
+                        Text(tr("系统设置", "系統設定", "Settings"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(p.blue)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ActionBtn(title: tr("测试铃声", "測試鈴聲", "Test alert"), color: p.green, filled: true) {
+                        model.testNotification()
+                    }
+                }
+            }
+        }
+        .card(p)
+    }
+
+    // MARK: - 家庭地址（D3）
+
+    private var homeCard: some View {
+        let p = model.p
+        let h = model.bundle?.home
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(tr("家庭地址", "家庭地址", "Home address"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+            if let h = h, !h.address.isEmpty {
+                Text(h.address + ([h.suburb, h.stateName, h.postcode].filter { !$0.isEmpty }.isEmpty ? "" : ", " + [h.suburb, h.stateName, h.postcode].filter { !$0.isEmpty }.joined(separator: " ")))
+                    .font(.system(size: 13))
+                    .foregroundColor(p.text)
+                HStack(spacing: 8) {
+                    ActionBtn(title: tr("修改", "修改", "Edit"), color: p.blue) { showHome = true }
+                    ActionBtn(title: tr("清除", "清除", "Clear"), color: p.red) {
+                        Task {
+                            let r = await model.clearHome()
+                            if r.0 { model.flash(r.1) } else { model.fail(r.1) }
+                        }
+                    }
+                }
+            } else {
+                Text(tr("用于路线结束时询问是否回家（暂未设置）。", "用於路線結束時詢問是否回家（尚未設定）。", "Used to ask whether to head home after a route (not set)."))
+                    .font(.system(size: 12))
+                    .foregroundColor(p.sub)
+                ActionBtn(title: tr("设置家庭地址", "設定家庭地址", "Set home"), color: p.accent, filled: true) { showHome = true }
+            }
+        }
+        .card(p)
+    }
+
+    // MARK: - 界面样式 & 语言（D6/D7）
+
+    private var appearanceCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(tr("界面样式", "介面樣式", "Appearance"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+            HStack(spacing: 8) {
+                ForEach(AppThemes.all, id: \.key) { t in
+                    let active = model.themeKey == t.key
+                    Button {
+                        model.setTheme(t.key)
+                    } label: {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 3) {
+                                Circle().fill(t.bg).frame(width: 14, height: 14)
+                                Circle().fill(t.card).frame(width: 14, height: 14)
+                                Circle().fill(t.accent).frame(width: 14, height: 14)
+                            }
+                            Text(t.name).font(.system(size: 12, weight: active ? .semibold : .regular)).foregroundColor(p.text)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(active ? p.field : Color.clear))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(active ? p.accent : p.line, lineWidth: active ? 1.5 : 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text(tr("语言", "語言", "Language"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+                .padding(.top, 4)
+            HStack(spacing: 8) {
+                ForEach(AppLang.options, id: \.id) { opt in
+                    let active = model.language == opt.id
+                    Button {
+                        model.setLanguage(opt.id)
+                    } label: {
+                        Text(opt.label)
+                            .font(.system(size: 13, weight: active ? .semibold : .regular))
+                            .foregroundColor(active ? .white : p.text)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(active ? p.accent : p.field))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .card(p)
+    }
+
+    // MARK: - 身份核实 / 退出 / 切站
+
+    private var identityCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(tr("身份与会话", "身分與工作階段", "Identity & session"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+            ActionBtn(title: tr("重置身份（换花名需重新自拍核实）", "重設身分（換花名需重新自拍核實）", "Reset identity (verify again)"), color: p.accent) {
+                showResetConfirm = true
+            }
+            ActionBtn(title: tr("退出登录", "登出", "Sign out"), color: p.red, filled: true) {
+                showLogoutConfirm = true
+            }
+            ActionBtn(title: tr("切换站点", "切換站點", "Change site"), color: p.blue) {
+                model.backToSites()
+            }
+        }
+        .card(p)
+    }
+
+    // MARK: - 辅助工具：WhatsApp / 到货录音
+
+    private var toolsCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(tr("通知与通话", "通知與通話", "Alerts & calls"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(p.text)
+            ActionBtn(title: tr("WhatsApp 通知绑定", "WhatsApp 通知綁定", "WhatsApp alerts"), color: p.green) {
+                showWhatsApp = true
+            }
+            ActionBtn(title: tr("到货通话录音", "到貨通話錄音", "Arrival call recordings"), color: p.blue) {
+                showRecords = true
+            }
+        }
+        .card(p)
     }
 }

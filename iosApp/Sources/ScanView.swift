@@ -1,263 +1,378 @@
 import SwiftUI
-import Shared
 import AVFoundation
+import UIKit
 
-final class ScannerEngine: NSObject, ObservableObject, AVCaptureMetadataOutputObjectsDelegate {
-    let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "me.happin.bris.scan")
-    @Published var torchOn = false
-    @Published var torchAvailable = false
-    @Published var cameraDenied = false
+final class VoiceSpeaker {
+    private let synth = AVSpeechSynthesizer()
 
-    var onCode: ((String) -> Void)?
-
-    private var device: AVCaptureDevice?
-    private var configured = false
-    private var paused = false
-    private var lastValue = ""
-    private var lastAt = Date(timeIntervalSince1970: 0)
-
-    func start() {
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        if status == .authorized {
-            configureAndRun()
-        } else if status == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in
-                DispatchQueue.main.async {
-                    if ok {
-                        self?.configureAndRun()
-                    } else {
-                        self?.cameraDenied = true
-                    }
-                }
-            }
+    func speak(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return }
+        let u = AVSpeechUtterance(string: t)
+        if AppLang.isEnglish {
+            u.voice = AVSpeechSynthesisVoice(language: "en-US")
+        } else if AppLang.isHant {
+            u.voice = AVSpeechSynthesisVoice(language: "zh-TW")
         } else {
-            cameraDenied = true
+            u.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         }
-    }
-
-    private func configureAndRun() {
-        if configured {
-            resume()
-            return
-        }
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            self.session.beginConfiguration()
-            if let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-               let input = try? AVCaptureDeviceInput(device: dev),
-               self.session.canAddInput(input) {
-                self.session.addInput(input)
-                self.device = dev
-            }
-            let output = AVCaptureMetadataOutput()
-            if self.session.canAddOutput(output) {
-                self.session.addOutput(output)
-                output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-                let wanted: [AVMetadataObject.ObjectType] = [
-                    .qr, .ean13, .ean8, .code128, .code39, .code93, .upce, .pdf417, .itf14, .aztec, .dataMatrix,
-                ]
-                let available = output.availableMetadataObjectTypes
-                output.metadataObjectTypes = wanted.filter { available.contains($0) }
-            }
-            self.session.commitConfiguration()
-            self.configured = true
-            DispatchQueue.main.async {
-                self.torchAvailable = (self.device?.hasTorch ?? false)
-            }
-            self.session.startRunning()
-        }
-    }
-
-    func stop() {
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
-        }
-    }
-
-    func resume() {
-        paused = false
-    }
-
-    func toggleTorch() {
-        guard let dev = device, dev.hasTorch else { return }
-        do {
-            try dev.lockForConfiguration()
-            if dev.torchMode == .on {
-                dev.torchMode = .off
-                torchOn = false
-            } else {
-                try dev.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
-                torchOn = true
-            }
-            dev.unlockForConfiguration()
-        } catch {
-            // 忽略手电筒切换失败
-        }
-    }
-
-    func metadataOutput(
-        _ output: AVCaptureMetadataOutput,
-        didOutput metadataObjects: [AVMetadataObject],
-        from connection: AVCaptureConnection
-    ) {
-        guard !paused else { return }
-        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let value = obj.stringValue,
-              !value.isEmpty else { return }
-        let now = Date()
-        if value == lastValue && now.timeIntervalSince(lastAt) < 1.5 { return }
-        lastValue = value
-        lastAt = now
-        paused = true
-        onCode?(value)
+        u.rate = 0.52
+        synth.stopSpeaking(at: .immediate)
+        synth.speak(u)
     }
 }
 
-struct QRScannerView: UIViewRepresentable {
-    let engine: ScannerEngine
-
-    func makeUIView(context: Context) -> PreviewView {
-        let v = PreviewView()
-        v.backgroundColor = .black
-        v.previewLayer.session = engine.session
-        v.previewLayer.videoGravity = .resizeAspectFill
-        return v
-    }
-
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
-
-    final class PreviewView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
+final class QRPreviewView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 }
 
+/// B6 扫码取货：连续扫多包计数 + 语音播报 + 手电筒 + 手动输入 PK/SO
 struct ScanView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.presentationMode) var presentationMode
-    @StateObject private var engine = ScannerEngine()
-    @State private var statusText: String = "对准包裹条码或二维码"
-    @State private var manual: String = ""
-    @State private var handling = false
-    @State private var finished = false
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var torchOn = false
+    @State private var manualCode = ""
+    @State private var busy = false
+    @State private var lastMessage = ""
+    @State private var lastOk = true
+    @State private var count = 0
+    @State private var history: [ScanLog] = []
+    @State private var voiceOn: Bool = (UserDefaults.standard.object(forKey: "bris_scan_voice") as? Bool) ?? true
+    @State private var speaker = VoiceSpeaker()
+    @State private var cameraError = ""
+    @State private var scannedCodes = Set<String>()
+
+    struct ScanLog: Identifiable {
+        let id: String
+        let code: String
+        let ok: Bool
+        let message: String
+        let at: Date
+    }
 
     var body: some View {
+        let p = model.p
         ZStack {
-            Color.black.ignoresSafeArea()
-            QRScannerView(engine: engine).ignoresSafeArea()
-            VStack {
+            p.bg.ignoresSafeArea()
+            VStack(spacing: 10) {
                 HStack {
-                    Button(action: { presentationMode.wrappedValue.dismiss() }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(11)
-                            .background(Circle().fill(Color.black.opacity(0.55)))
-                    }
+                    Text(tr("扫码取货", "掃碼取貨", "Scan to pick up"))
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(p.text)
                     Spacer()
-                    Text("扫码取货")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Button(action: { engine.toggleTorch() }) {
-                        Image(systemName: engine.torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundColor(engine.torchOn ? .brandAccent : .white)
-                            .padding(11)
-                            .background(Circle().fill(Color.black.opacity(0.55)))
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(tr("关闭", "關閉", "Close")).font(.system(size: 14)).foregroundColor(p.sub)
                     }
-                    .opacity(engine.torchAvailable ? 1.0 : 0.35)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.top, 14)
 
-                Spacer()
+                ZStack {
+                    QRScannerView(torchOn: $torchOn, onCode: { code in
+                        handleCode(code)
+                    }, onError: { msg in
+                        cameraError = msg
+                    })
+                    .frame(height: 270)
+                    .background(Color.black)
 
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.brandAccent, lineWidth: 3)
-                    .frame(width: 250, height: 170)
+                    if !cameraError.isEmpty {
+                        Text(cameraError)
+                            .font(.system(size: 13))
+                            .foregroundColor(.white)
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.6)))
+                    }
 
-                Text("请将条码 / 二维码置于框内，光线不足可点右上角手电筒")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.85))
-                    .padding(.top, 14)
+                    if cameraError.isEmpty {
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(model.p.accent, lineWidth: 2.5)
+                            .frame(width: 190, height: 190)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 14)
 
-                Spacer()
-
-                VStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        if handling || finished {
-                            ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .brandAccent))
+                // 控件：手电筒 / 语音 / 试听
+                HStack(spacing: 8) {
+                    Button {
+                        torchOn.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                            Text(torchOn ? tr("手电筒 开", "手電筒 開", "Torch on") : tr("手电筒 关", "手電筒 關", "Torch off"))
                         }
-                        Text(statusText)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.white)
-                            .multilineTextAlignment(.center)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(torchOn ? .white : p.text)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(torchOn ? p.accent : p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
                     }
-                    if engine.cameraDenied {
-                        Text("相机权限未开启：请到系统设置允许相机访问，或在下方手动输入条码。")
-                            .font(.system(size: 12))
-                            .foregroundColor(.textSub)
-                            .multilineTextAlignment(.center)
+                    .buttonStyle(.plain)
+
+                    Button {
+                        voiceOn.toggle()
+                        UserDefaults.standard.set(voiceOn, forKey: "bris_scan_voice")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: voiceOn ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            Text(voiceOn ? tr("语音 开", "語音 開", "Voice on") : tr("语音 关", "語音 關", "Voice off"))
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(voiceOn ? .white : p.text)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(voiceOn ? p.green : p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
                     }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        speaker.speak(tr("扫码取货已开启，请扫描包裹二维码", "掃碼取貨已開啟，請掃描包裹二維碼", "Scan pickup is ready. Scan the package QR code."))
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.circle")
+                            Text(tr("试听", "試聽", "Test"))
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(p.text)
+                        .frame(width: 78)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+
+                // 最近结果
+                if !lastMessage.isEmpty {
                     HStack(spacing: 8) {
-                        TextField("手动输入条码/订单号", text: $manual)
-                            .font(.system(size: 15))
+                        Image(systemName: lastOk ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundColor(lastOk ? p.green : p.red)
+                        Text(lastMessage)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(p.text)
+                            .lineLimit(2)
+                        Spacer()
+                        if count > 0 {
+                            Pill(text: tr("已扫 \(count) 包", "已掃 \(count) 包", "\(count) scanned"), color: p.green)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill((lastOk ? p.green : p.red).opacity(0.14)))
+                    .padding(.horizontal, 14)
+                }
+
+                // 手动输入
+                HStack(spacing: 8) {
+                    TextField(tr("手动输入包裹号/订单号（PK/SO）", "手動輸入包裹號/訂單號（PK/SO）", "Enter package/order code (PK/SO)"), text: $manualCode)
+                        .autocapitalization(.allCharacters)
+                        .disableAutocorrection(true)
+                        .font(.system(size: 14))
+                        .foregroundColor(p.text)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.field))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
+                    Button {
+                        let c = manualCode.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if c.isEmpty { return }
+                        handleCode(c)
+                        manualCode = ""
+                    } label: {
+                        Text(tr("提交", "提交", "Submit"))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color(hex: 0x0B121B)))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cardLine, lineWidth: 1))
-                            .autocapitalization(.allCharacters)
-                            .disableAutocorrection(true)
-                        Button(action: { submit(manual) }) {
-                            Text("取货")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 11)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(Color.brandAccent))
-                        }
-                        .disabled(manual.isEmpty || handling || finished)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.accent))
                     }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
                 }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 16).fill(Color.cardBg.opacity(0.96)))
-                .padding(.horizontal, 16)
-                .padding(.bottom, 18)
+                .padding(.horizontal, 14)
+
+                // 最近扫码记录
+                if !history.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(history.prefix(12)) { h in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: h.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(h.ok ? p.green : p.red)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(h.code).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundColor(p.sub)
+                                        Text(h.message).font(.system(size: 12)).foregroundColor(p.text)
+                                    }
+                                    Spacer()
+                                    Text(shortTimeHMS(h.at)).font(.system(size: 10)).foregroundColor(p.sub)
+                                }
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(p.card))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    }
+                } else {
+                    Text(tr("支持包裹号二维码（PK…）与订单号二维码（SO…）；扫到后自动取货并语音播报。",
+                            "支援包裹號二維碼（PK…）與訂單號二維碼（SO…）；掃到後自動取貨並語音播報。",
+                            "Supports package (PK…) and order (SO…) QR codes. Picked up automatically with voice feedback."))
+                        .font(.system(size: 12))
+                        .foregroundColor(p.sub)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                    Spacer(minLength: 0)
+                }
             }
-        }
-        .onAppear {
-            engine.onCode = { code in
-                submit(code)
-            }
-            engine.start()
-        }
-        .onDisappear {
-            engine.stop()
         }
     }
 
-    private func submit(_ code: String) {
-        if handling || finished { return }
-        handling = true
-        statusText = "正在取货…"
-        Task { @MainActor in
-            let r = await model.pickupByCode(code)
-            handling = false
-            if r.0 {
-                finished = true
-                statusText = "取货成功：\(r.1)"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                    presentationMode.wrappedValue.dismiss()
+    private func shortTimeHMS(_ d: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df.string(from: d)
+    }
+
+    private func handleCode(_ raw: String) {
+        let c = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if c.isEmpty || busy { return }
+        busy = true
+        Task {
+            let r = await model.pickupByCode(c)
+            await MainActor.run {
+                busy = false
+                lastOk = r.ok
+                var msg = r.message
+                if r.ok {
+                    if !scannedCodes.contains(c) {
+                        scannedCodes.insert(c)
+                        count += 1
+                    }
+                    if model.bundle?.selfClaimEnabled == true {
+                        msg += " " + tr("（自助接单）", "（自助接單）", "(Self-claim)")
+                    }
                 }
-            } else {
-                statusText = r.1
-                engine.resume()
+                lastMessage = msg
+                history.insert(ScanLog(id: UUID().uuidString, code: c, ok: r.ok, message: msg, at: Date()), at: 0)
+                if history.count > 30 { history.removeLast(history.count - 30) }
+                if voiceOn {
+                    let say = r.ok ? msg : (tr("取货失败，", "取貨失敗，", "Pickup failed, ") + msg)
+                    speaker.speak(say)
+                }
+            }
+        }
+    }
+}
+
+/// 相机二维码扫描视图（AVFoundation）
+struct QRScannerView: UIViewRepresentable {
+    @Binding var torchOn: Bool
+    let onCode: (String) -> Void
+    let onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> QRPreviewView {
+        let view = QRPreviewView()
+        let session = AVCaptureSession()
+        context.coordinator.session = session
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        if auth == .denied || auth == .restricted {
+            DispatchQueue.main.async {
+                onError(tr("相机权限未开启，请到系统设置中允许使用相机。", "相機權限未開啟，請到系統設定中允許使用相機。", "Camera permission denied. Enable it in Settings."))
+            }
+            return view
+        }
+
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            DispatchQueue.main.async {
+                onError(tr("当前设备没有可用相机，请使用下方手动输入。", "目前裝置沒有可用相機，請使用下方手動輸入。", "No camera available. Use manual input below."))
+            }
+            return view
+        }
+        context.coordinator.device = device
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+            DispatchQueue.main.async {
+                onError(tr("无法启动相机，请使用下方手动输入。", "無法啟動相機，請使用下方手動輸入。", "Cannot start camera. Use manual input below."))
+            }
+            return view
+        }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        if session.canAddOutput(output) {
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(context.coordinator, queue: DispatchQueue.main)
+            if output.availableMetadataObjectTypes.contains(.qr) {
+                output.metadataObjectTypes = [.qr]
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            if !session.isRunning { session.startRunning() }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: QRPreviewView, context: Context) {
+        context.coordinator.setTorch(torchOn)
+    }
+
+    static func dismantleUIView(_ uiView: QRPreviewView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+        private let parent: QRScannerView
+        var session: AVCaptureSession?
+        var device: AVCaptureDevice?
+        private var lastCode = ""
+        private var lastAt = Date.distantPast
+
+        init(_ parent: QRScannerView) {
+            self.parent = parent
+        }
+
+        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+            guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+                  let s = obj.stringValue, !s.isEmpty else { return }
+            let now = Date()
+            if s == lastCode && now.timeIntervalSince(lastAt) < 2.2 { return }
+            lastCode = s
+            lastAt = now
+            parent.onCode(s)
+        }
+
+        func setTorch(_ on: Bool) {
+            guard let d = device, d.hasTorch else { return }
+            if d.torchMode == (on ? .on : .off) { return }
+            do {
+                try d.lockForConfiguration()
+                d.torchMode = on ? .on : .off
+                d.unlockForConfiguration()
+            } catch {
+                // 忽略
+            }
+        }
+
+        func stop() {
+            if let s = session, s.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async { s.stopRunning() }
+            }
+            if let d = device, d.hasTorch, d.torchMode == .on {
+                try? d.lockForConfiguration()
+                d.torchMode = .off
+                d.unlockForConfiguration()
             }
         }
     }

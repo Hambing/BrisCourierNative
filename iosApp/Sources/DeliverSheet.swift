@@ -1,238 +1,423 @@
 import SwiftUI
-import Shared
-import UIKit
 
-private struct HandoverOption: Identifiable {
-    let id: String
-    let label: String
-}
-
+/// B7 整包送达 / B11 补传凭证（同一弹窗，按包裹状态自动切换模式）
 struct DeliverSheet: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.presentationMode) var presentationMode
-    let order: CourierOrder
-    let onResult: (Bool, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    let card: STaskCard
+    var onDone: (() -> Void)? = nil
 
-    @State private var handover: String = "face"
+    @State private var handover: String = ""
     @State private var note: String = ""
     @State private var deliveryPhotos: [String] = []
-    @State private var deliveryThumbs: [UIImage] = []
     @State private var cashPhotos: [String] = []
-    @State private var cashThumbs: [UIImage] = []
-    @State private var showPicker = false
-    @State private var pickerSource: UIImagePickerController.SourceType = .camera
-    @State private var pickerForCash = false
-    @State private var showPhotoMenu = false
-    @State private var menuForCash = false
     @State private var submitting = false
-    @State private var errorText = ""
+    @State private var errorMsg = ""
 
-    private let handovers: [HandoverOption] = [
-        HandoverOption(id: "face", label: "当面签收"),
-        HandoverOption(id: "door", label: "放门口"),
-        HandoverOption(id: "mailbox", label: "放信箱"),
-        HandoverOption(id: "other", label: "其他"),
-    ]
+    private var pkg: SPackage? { card.pkg }
+    private var rep: SOrder { card.rep }
+    private var isProofOnly: Bool { pkg?.isDeliveredAll ?? false }
+    private var cashRequired: Bool { pkg?.cashRequired ?? false }
+    private var cashTotal: Double { pkg?.cashTotal ?? 0 }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        let p = model.p
+        ZStack {
+            p.bg.ignoresSafeArea()
+            VStack(spacing: 0) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("确认送达")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundColor(.white)
-                        Text(order.orderNo + " · " + order.customerName)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(titleText)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(p.text)
+                        Text(subTitle)
                             .font(.system(size: 12))
-                            .foregroundColor(.textSub)
+                            .foregroundColor(p.sub)
                     }
                     Spacer()
-                    Button(action: { presentationMode.wrappedValue.dismiss() }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(.textSub)
-                            .padding(9)
-                            .background(Circle().fill(Color.cardBg))
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(tr("取消", "取消", "Cancel")).font(.system(size: 14)).foregroundColor(p.sub)
                     }
                 }
-                .padding(.top, 18)
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
 
-                Text(order.fullAddress)
-                    .font(.system(size: 13))
-                    .foregroundColor(.textSub)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !errorMsg.isEmpty {
+                            BannerView(text: errorMsg, color: p.red)
+                        }
+                        summaryCard
+                        if !existingProofs.isEmpty {
+                            existingProofsSection
+                        }
+                        if !isProofOnly {
+                            handoverSection
+                        }
+                        PhotoAttachRow(
+                            title: tr("交付照片", "交付照片", "Delivery photo"),
+                            required: cashRequired,
+                            photos: $deliveryPhotos
+                        )
+                        .card(p)
+                        if cashRequired || !cashPhotos.isEmpty {
+                            PhotoAttachRow(
+                                title: tr("现金收款照片", "現金收款照片", "Cash photo"),
+                                required: cashRequired,
+                                photos: $cashPhotos
+                            )
+                            .card(p)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(tr("备注（可选）", "備註（可選）", "Note (optional)"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(p.sub)
+                            TextEditor(text: $note)
+                                .font(.system(size: 14))
+                                .foregroundColor(p.text)
+                                .frame(height: 70)
+                                .padding(6)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(p.field))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.line, lineWidth: 1))
+                        }
+                        .card(p)
 
-                if order.isCash {
-                    BannerView(text: "现金单：需拍摄现金收款凭证照片，金额 $\(String(format: "%.2f", order.total))", color: .brandAccent)
+                        Text(isProofOnly
+                             ? tr("补传凭证只补充照片，不会改变订单状态。", "補傳憑證只補充照片，不會改變訂單狀態。", "Adding proof only uploads photos and does not change order status.")
+                             : tr("普通单交付照可稍后补传；现金单必须上传交付照与现金收款照。", "普通單交付照可稍後補傳；現金單必須上傳交付照與現金收款照。", "For normal orders the delivery photo can be added later; cash orders require both photos now."))
+                            .font(.system(size: 12))
+                            .foregroundColor(p.sub)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("交付方式")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.textSub)
-                    Picker("", selection: $handover) {
-                        ForEach(handovers) { item in
-                            Text(item.label).tag(item.id)
+                VStack(spacing: 8) {
+                    Button {
+                        Task { await submit() }
+                    } label: {
+                        if submitting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Text(isProofOnly ? tr("补传凭证", "補傳憑證", "Upload proof") : tr("确认送达", "確認送達", "Confirm delivery"))
                         }
                     }
-                    .pickerStyle(SegmentedPickerStyle())
+                    .buttonStyle(PrimaryButtonStyle(color: p.green, disabled: submitting))
+                    .disabled(submitting)
                 }
-
-                photoSection(
-                    title: order.isCash ? "送达照片（至少 1 张）" : "送达照片（至少 1 张）",
-                    thumbs: deliveryThumbs,
-                    onAdd: {
-                        menuForCash = false
-                        showPhotoMenu = true
-                    },
-                    onRemove: { index in
-                        if index < deliveryThumbs.count {
-                            deliveryThumbs.remove(at: index)
-                            if index < deliveryPhotos.count { deliveryPhotos.remove(at: index) }
-                        }
-                    }
-                )
-
-                if order.isCash {
-                    photoSection(
-                        title: "现金收款凭证（至少 1 张）",
-                        thumbs: cashThumbs,
-                        onAdd: {
-                            menuForCash = true
-                            showPhotoMenu = true
-                        },
-                        onRemove: { index in
-                            if index < cashThumbs.count {
-                                cashThumbs.remove(at: index)
-                                if index < cashPhotos.count { cashPhotos.remove(at: index) }
-                            }
-                        }
-                    )
-                }
-
-                FieldBox(title: "备注（可选）", text: $note)
-
-                if !errorText.isEmpty {
-                    BannerView(text: errorText)
-                }
-
-                Button(action: { submit() }) {
-                    if submitting {
-                        ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                    } else {
-                        Text("确认送达")
-                    }
-                }
-                .buttonStyle(PrimaryButtonStyle(color: .brandGreen))
-                .disabled(submitting)
-                .padding(.top, 4)
-                .padding(.bottom, 24)
-            }
-            .padding(.horizontal, 18)
-        }
-        .background(Color.brandBg.ignoresSafeArea())
-        .confirmationDialog("选择照片来源", isPresented: $showPhotoMenu, titleVisibility: .visible) {
-            Button("拍照") {
-                pickerSource = .camera
-                pickerForCash = menuForCash
-                showPicker = true
-            }
-            Button("从相册选择") {
-                pickerSource = .photoLibrary
-                pickerForCash = menuForCash
-                showPicker = true
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $showPicker) {
-            ImagePicker(sourceType: pickerSource) { image in
-                guard let url = ImageUtil.dataUrl(image) else {
-                    errorText = "照片处理失败，请重试"
-                    return
-                }
-                if pickerForCash {
-                    cashPhotos.append(url)
-                    cashThumbs.append(ImageUtil.thumbnail(image))
-                } else {
-                    deliveryPhotos.append(url)
-                    deliveryThumbs.append(ImageUtil.thumbnail(image))
-                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(p.bg)
             }
         }
     }
 
-    private func photoSection(
-        title: String,
-        thumbs: [UIImage],
-        onAdd: @escaping () -> Void,
-        onRemove: @escaping (Int) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.textSub)
+    private var titleText: String {
+        if isProofOnly { return tr("补传凭证", "補傳憑證", "Add proof") }
+        if card.members.count > 1 { return tr("整包送达确认（合并 \(card.members.count) 单）", "整包送達確認（合併 \(card.members.count) 單）", "Deliver package (\(card.members.count) orders)") }
+        return tr("确认送达", "確認送達", "Confirm delivery")
+    }
+
+    private var subTitle: String {
+        if let pk = pkg, !pk.packageNo.isEmpty { return tr("包裹 \(pk.packageNo)", "包裹 \(pk.packageNo)", "Package \(pk.packageNo)") }
+        return tr("订单 \(rep.orderNo)", "訂單 \(rep.orderNo)", "Order \(rep.orderNo)")
+    }
+
+    private var existingProofs: [SProofRow] {
+        var out: [SProofRow] = []
+        for m in card.members {
+            out.append(contentsOf: model.bundle?.proofs(forOrderNo: m.orderNo) ?? [])
+        }
+        return out
+    }
+
+    private var summaryCard: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 8) {
+            if let pk = pkg {
+                HStack(spacing: 6) {
+                    Text(tr("包裹 \(pk.packageNo)", "包裹 \(pk.packageNo)", "Package \(pk.packageNo)"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(p.text)
+                    if pk.orderCount > 1 || card.members.count > 1 {
+                        Pill(text: tr("合并 \(max(pk.orderCount, card.members.count)) 单", "合併 \(max(pk.orderCount, card.members.count)) 單", "\(max(pk.orderCount, card.members.count)) orders"), color: p.blue)
+                    }
+                    if pk.isDeferred {
+                        Pill(text: tr("暂缓", "暫緩", "Deferred"), color: p.accent)
+                    }
+                }
+            }
+            if cashRequired || cashTotal > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "banknote.fill").foregroundColor(p.red)
+                    Text(tr("本包现金合计 \(model.fmtMoney(cashTotal, rep.currency))（\(pkg?.cashOrderCount ?? 0) 单）", "本包現金合計 \(model.fmtMoney(cashTotal, rep.currency))（\(pkg?.cashOrderCount ?? 0) 單）", "Cash total \(model.fmtMoney(cashTotal, rep.currency)) (\(pkg?.cashOrderCount ?? 0) order(s))"))
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(p.red)
+                }
+            }
+            ForEach(card.members, id: \.orderNo) { m in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(m.orderNo).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundColor(p.sub)
+                        Text(m.customerName).font(.system(size: 13, weight: .medium)).foregroundColor(p.text)
+                        Spacer()
+                        Text(model.fmtMoney(m.total, m.currency)).font(.system(size: 13, weight: .semibold)).foregroundColor(m.isCash ? p.red : p.text)
+                        if m.isCash { Pill(text: tr("现金", "現金", "Cash"), color: p.red) }
+                    }
+                    if !m.address.isEmpty {
+                        Text(m.fullAddress).font(.system(size: 12)).foregroundColor(p.sub)
+                    }
+                    if !m.note.isEmpty {
+                        Text(tr("客户备注：", "客戶備註：", "Customer note: ") + m.note).font(.system(size: 12)).foregroundColor(p.accent)
+                    }
+                }
+                .padding(.vertical, 3)
+                if m.orderNo != card.members.last?.orderNo {
+                    Divider().background(p.line)
+                }
+            }
+        }
+        .card(p)
+    }
+
+    private var existingProofsSection: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(tr("已上传凭证（\(existingProofs.count)）", "已上傳憑證（\(existingProofs.count)）", "Uploaded proof (\(existingProofs.count))"))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(p.text)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(0..<thumbs.count, id: \.self) { i in
-                        ZStack(alignment: .topTrailing) {
-                            Image(uiImage: thumbs[i])
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 82, height: 82)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            Button(action: { onRemove(i) }) {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 18))
-                                    .foregroundColor(.brandRed)
-                            }
-                            .offset(x: 6, y: -6)
-                        }
-                    }
-                    Button(action: onAdd) {
-                        VStack(spacing: 4) {
-                            Image(systemName: "camera.fill")
-                                .font(.system(size: 20))
-                                .foregroundColor(.brandAccent)
-                            Text("添加")
-                                .font(.system(size: 11))
-                                .foregroundColor(.textSub)
-                        }
-                        .frame(width: 82, height: 82)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0x0B121B)))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cardLine, lineWidth: 1))
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(existingProofs, id: \.id) { proof in
+                        ProofThumbView(proof: proof)
                     }
                 }
-                .padding(.vertical, 4)
             }
+        }
+        .card(p)
+    }
+
+    private var handoverSection: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(tr("交付场景（必选）", "交付場景（必選）", "Handover (required)"))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(p.text)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(handoverOptions(), id: \.code) { opt in
+                    let active = handover == opt.code
+                    Button {
+                        handover = opt.code
+                    } label: {
+                        Text(opt.label)
+                            .font(.system(size: 14, weight: active ? .semibold : .regular))
+                            .foregroundColor(active ? .white : p.text)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(active ? p.accent : p.field))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(active ? Color.clear : p.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .card(p)
+    }
+
+    private func submit() async {
+        errorMsg = ""
+        if !isProofOnly && handover.isEmpty {
+            errorMsg = tr("请先选择交付场景", "請先選擇交付場景", "Choose a handover option")
+            return
+        }
+        if cashRequired && deliveryPhotos.isEmpty {
+            errorMsg = tr("现金单必须上传交付照片", "現金單必須上傳交付照片", "Cash orders require a delivery photo")
+            return
+        }
+        if cashRequired && cashPhotos.isEmpty {
+            errorMsg = tr("现金单必须上传现金收款照片", "現金單必須上傳現金收款照片", "Cash orders require a cash photo")
+            return
+        }
+        submitting = true
+        defer { submitting = false }
+        let result: (Bool, String)
+        if isProofOnly {
+            result = await model.addProofs(card: card, deliveryPhotos: deliveryPhotos, cashPhotos: cashPhotos, handover: handover, note: note)
+        } else {
+            result = await model.deliverCard(card: card, handover: handover, note: note, deliveryPhotos: deliveryPhotos, cashPhotos: cashPhotos)
+        }
+        if result.0 {
+            model.flash(result.1)
+            onDone?()
+            dismiss()
+        } else {
+            errorMsg = result.1
+        }
+    }
+}
+
+/// B11 凭证查看 / 补传弹窗
+struct ProofSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let card: STaskCard
+
+    @State private var deliveryPhotos: [String] = []
+    @State private var cashPhotos: [String] = []
+    @State private var handover: String = ""
+    @State private var note: String = ""
+    @State private var submitting = false
+    @State private var errorMsg = ""
+    @State private var showDeliver = false
+
+    private var proofs: [SProofRow] {
+        var out: [SProofRow] = []
+        for m in card.members {
+            out.append(contentsOf: model.bundle?.proofs(forOrderNo: m.orderNo) ?? [])
+        }
+        return out
+    }
+
+    var body: some View {
+        let p = model.p
+        ZStack {
+            p.bg.ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Text(tr("凭证与补传", "憑證與補傳", "Proof & upload"))
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(p.text)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(tr("关闭", "關閉", "Close")).font(.system(size: 14)).foregroundColor(p.sub)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !errorMsg.isEmpty {
+                            BannerView(text: errorMsg, color: p.red)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(packageTitle)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(p.text)
+                            let pk = card.pkg
+                            if let pk = pk {
+                                Text(tr("交付照 \(pk.deliveryPhotoCount) 张 · 现金照 \(pk.cashPhotoCount) 张 · 签收 \(pk.deliveryCount)/\(max(pk.orderCount, card.members.count)) 单",
+                                        "交付照 \(pk.deliveryPhotoCount) 張 · 現金照 \(pk.cashPhotoCount) 張 · 簽收 \(pk.deliveryCount)/\(max(pk.orderCount, card.members.count)) 單",
+                                        "Delivery photos \(pk.deliveryPhotoCount) · Cash photos \(pk.cashPhotoCount) · Delivered \(pk.deliveryCount)/\(max(pk.orderCount, card.members.count))"))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(p.sub)
+                                if pk.isNeedsFix {
+                                    HStack(spacing: 6) {
+                                        Pill(text: tr("待补照片", "待補照片", "Photo needed"), color: p.red)
+                                        if pk.isMissingDelivery { Pill(text: tr("缺交付照", "缺交付照", "Missing delivery"), color: p.red) }
+                                        if pk.isMissingCash { Pill(text: tr("缺现金照", "缺現金照", "Missing cash"), color: p.red) }
+                                    }
+                                }
+                            }
+                        }
+                        .card(p)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(tr("已上传凭证（\(proofs.count)）", "已上傳憑證（\(proofs.count)）", "Uploaded proof (\(proofs.count))"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(p.text)
+                            if proofs.isEmpty {
+                                Text(tr("暂无已上传凭证", "暫無已上傳憑證", "No proof uploaded yet"))
+                                    .font(.system(size: 13))
+                                    .foregroundColor(p.sub)
+                            } else {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        ForEach(proofs, id: \.id) { proof in
+                                            ProofThumbView(proof: proof)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .card(p)
+
+                        if !(card.pkg?.isDeliveredAll ?? false) {
+                            PhotoAttachRow(title: tr("补传交付照片", "補傳交付照片", "Add delivery photo"), required: false, photos: $deliveryPhotos).card(p)
+                            PhotoAttachRow(title: tr("补传现金照片", "補傳現金照片", "Add cash photo"), required: false, photos: $cashPhotos).card(p)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(tr("交付场景（可选）", "交付場景（可選）", "Handover (optional)")).font(.system(size: 12, weight: .medium)).foregroundColor(p.sub)
+                                HStack(spacing: 6) {
+                                    ForEach(handoverOptions(), id: \.code) { opt in
+                                        let active = handover == opt.code
+                                        Button {
+                                            handover = active ? "" : opt.code
+                                        } label: {
+                                            Text(opt.label)
+                                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                                .foregroundColor(active ? .white : p.text)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 7)
+                                                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(active ? p.accent : p.field))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .card(p)
+                            Button {
+                                Task {
+                                    submitting = true
+                                    errorMsg = ""
+                                    let r = await model.addProofs(card: card, deliveryPhotos: deliveryPhotos, cashPhotos: cashPhotos, handover: handover, note: note)
+                                    submitting = false
+                                    if r.0 {
+                                        model.flash(r.1)
+                                        deliveryPhotos = []
+                                        cashPhotos = []
+                                        await model.refreshBundle(silent: true)
+                                    } else {
+                                        errorMsg = r.1
+                                    }
+                                }
+                            } label: {
+                                if submitting {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Text(tr("补传凭证", "補傳憑證", "Upload proof"))
+                                }
+                            }
+                            .buttonStyle(PrimaryButtonStyle(color: p.accent, disabled: submitting || (deliveryPhotos.isEmpty && cashPhotos.isEmpty)))
+                            .disabled(submitting || (deliveryPhotos.isEmpty && cashPhotos.isEmpty))
+                        } else {
+                            Button {
+                                showDeliver = true
+                            } label: {
+                                Text(tr("打开送达确认", "開啟送達確認", "Open delivery confirm"))
+                            }
+                            .buttonStyle(SecondaryButtonStyle(bg: p.card, line: p.line, fg: p.text))
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+        .sheet(isPresented: $showDeliver) {
+            DeliverSheet(card: card).environmentObject(model)
         }
     }
 
-    private func submit() {
-        if submitting { return }
-        if deliveryPhotos.isEmpty {
-            errorText = "请至少拍摄 1 张送达照片"
-            return
+    private var packageTitle: String {
+        if let pk = card.pkg, !pk.packageNo.isEmpty {
+            return tr("包裹 \(pk.packageNo)（\(card.members.count) 单）", "包裹 \(pk.packageNo)（\(card.members.count) 單）", "Package \(pk.packageNo) (\(card.members.count) orders)")
         }
-        if order.isCash && cashPhotos.isEmpty {
-            errorText = "现金单需拍摄 1 张现金收款凭证照片"
-            return
-        }
-        errorText = ""
-        submitting = true
-        Task { @MainActor in
-            let r = await model.deliver(
-                order,
-                handover: handover,
-                note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-                deliveryPhotos: deliveryPhotos,
-                cashPhotos: cashPhotos
-            )
-            submitting = false
-            if r.0 {
-                onResult(true, r.1)
-                presentationMode.wrappedValue.dismiss()
-            } else {
-                errorText = r.1
-            }
-        }
+        return tr("订单 \(card.rep.orderNo)", "訂單 \(card.rep.orderNo)", "Order \(card.rep.orderNo)")
     }
 }

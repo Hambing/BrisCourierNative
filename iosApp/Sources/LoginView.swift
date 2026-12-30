@@ -3,219 +3,254 @@ import Shared
 
 struct LoginView: View {
     @EnvironmentObject var model: AppModel
-    @State private var tab: Int = 0
-    @State private var guestName: String = ""
-    @State private var showSiteSelect = false
 
     var body: some View {
+        let p = model.p
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("登录")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(.white)
-                        if let s = model.site {
-                            Text("站点：\(s.label)")
-                                .font(.system(size: 12))
-                                .foregroundColor(.textSub)
-                        }
-                    }
-                    Spacer()
-                    Button(action: { showSiteSelect = true }) {
-                        Text("切换站点")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.brandBlue)
-                    }
-                }
-                .padding(.top, 18)
-
+            VStack(alignment: .leading, spacing: 14) {
+                header
                 if let b = model.banner {
-                    BannerView(text: b)
+                    BannerView(text: b, color: p.red) { model.banner = nil }
                 }
-
-                Picker("", selection: $tab) {
-                    Text("固定账号").tag(0)
-                    Text("花名进入").tag(1)
-                }
-                .pickerStyle(SegmentedPickerStyle())
-
-                if tab == 0 {
-                    fixedAccountSection
+                tabBar
+                if model.loginTab == .flow {
+                    flowSection
                 } else {
-                    guestSection
+                    fixedSection
                 }
-
-                if model.slotsLoading {
-                    HStack(spacing: 8) {
-                        ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .textSub))
-                        Text("正在加载花名…").font(.system(size: 13)).foregroundColor(.textSub)
-                    }
-                }
-
-                if !model.slots.isEmpty {
-                    slotsSection
-                }
-
-                Spacer(minLength: 30)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 30)
         }
-        .onAppear {
-            if model.account.isEmpty {
-                // 固定账号输入框预填上次登录账号（服务端 fixed/session 有返回时已在 model.account）
+        .toastHost()
+        .task {
+            if model.loginTab == .flow && model.slots.isEmpty && !model.slotsLoading {
+                await model.loadSlots()
             }
-        }
-        .sheet(isPresented: $showSiteSelect) {
-            VStack(spacing: 14) {
-                Text("切换站点")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.top, 20)
-                ForEach(model.sitesList, id: \.siteId) { s in
-                    Button(action: {
-                        showSiteSelect = false
-                        model.chooseSite(s)
-                    }) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(s.label).font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
-                                Text(s.baseUrl).font(.system(size: 12)).foregroundColor(.textSub)
-                            }
-                            Spacer()
-                            if model.site?.siteId == s.siteId {
-                                Image(systemName: "checkmark.circle.fill").foregroundColor(.brandGreen)
-                            }
-                        }
-                        .card()
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-                Spacer()
-                Button(action: { showSiteSelect = false }) {
-                    Text("取消")
-                }
-                .buttonStyle(SecondaryButtonStyle())
-                .padding(.horizontal, 20)
-                .padding(.bottom, 16)
-            }
-            .padding(.horizontal, 20)
-            .background(Color.brandBg.ignoresSafeArea())
         }
     }
 
-    private var fixedAccountSection: some View {
-        VStack(spacing: 12) {
-            FieldBox(title: "账号", text: $model.account, keyboard: .emailAddress)
-            FieldBox(title: "密码", text: $model.password, secure: true)
-            Toggle(isOn: $model.remember) {
-                Text("记住登录").font(.system(size: 14)).foregroundColor(.textSub)
-            }
-            .toggleStyle(SwitchToggleStyle(tint: .brandAccent))
-
-            Button(action: {
-                Task { await model.doFixedLogin() }
-            }) {
-                if model.busy {
-                    ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                } else {
-                    Text("登录并选择花名")
-                }
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(model.busy)
-
-            Text("登录固定账号后，从下方花名列表选择本次使用的花名。")
-                .font(.system(size: 12))
-                .foregroundColor(.textSub)
-        }
-        .padding(.top, 4)
-    }
-
-    private var guestSection: some View {
-        VStack(spacing: 12) {
-            FieldBox(title: "花名（输入你本次使用的花名）", text: $guestName)
-            Text("无需账号密码。提交后等待管理员在后台批准，批准后自动进入。")
-                .font(.system(size: 12))
-                .foregroundColor(.textSub)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button(action: {
-                Task { await model.submitName(guestName) }
-            }) {
-                if model.busy {
-                    ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                } else {
-                    Text("提交花名，等待授权")
-                }
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(model.busy)
-        }
-        .padding(.top, 4)
-    }
-
-    private var slotsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("选择花名")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button(action: {
-                    Task { await model.loadSlots() }
-                }) {
-                    Text("刷新")
+    private var header: some View {
+        let p = model.p
+        return HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("BRIS " + tr("脚夫端", "腳夫端", "Courier"))
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundColor(p.text)
+                if let site = model.site {
+                    Text(site.label)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.brandBlue)
+                        .foregroundColor(p.accent)
                 }
             }
-            ForEach(model.slots, id: \.name) { slot in
-                Button(action: {
-                    if slot.isAvailable || slot.isMine {
-                        Task { await model.submitName(slot.name) }
-                    }
-                }) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(slot.name)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.white)
-                            Text(slotSubtitle(slot))
-                                .font(.system(size: 12))
-                                .foregroundColor(.textSub)
+            Spacer()
+            // D10 登录页主题 / 语言快捷入口
+            HStack(spacing: 8) {
+                Button {
+                    let all = AppThemes.all
+                    let idx = all.firstIndex { $0.key == model.themeKey } ?? 0
+                    let next = all[(idx + 1) % all.count]
+                    model.setTheme(next.key)
+                } label: {
+                    Image(systemName: "paintpalette")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(p.text)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
+                }
+                Menu {
+                    ForEach(AppLang.options, id: \.id) { opt in
+                        Button {
+                            model.setLanguage(opt.id)
+                        } label: {
+                            Text(opt.label + (model.language == opt.id ? " ✓" : ""))
                         }
-                        Spacer()
-                        Text(slotBadge(slot))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(slotColor(slot))
                     }
-                    .card()
+                } label: {
+                    Image(systemName: "globe")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(p.text)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(p.line, lineWidth: 1))
                 }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(!slot.isAvailable && !slot.isMine)
+            }
+        }
+        .padding(.top, 18)
+    }
+
+    private var tabBar: some View {
+        let p = model.p
+        return HStack(spacing: 8) {
+            tabButton(title: tr("流动脚夫 · 选花名", "流動腳夫 · 選花名", "Ad-hoc · Pick a name"), active: model.loginTab == .flow) {
+                model.switchLoginTab(.flow)
+            }
+            tabButton(title: tr("固定账号", "固定帳號", "Fixed account"), active: model.loginTab == .fixed) {
+                model.switchLoginTab(.fixed)
             }
         }
     }
 
-    private func slotSubtitle(_ slot: RiderSlot) -> String {
-        if !slot.notice.isEmpty { return slot.notice }
-        if slot.isMine { return "本机正在使用" }
-        switch slot.state {
-        case "occupied": return "被占用，剩余 \(slot.remainingSeconds / 60) 分钟"
-        case "self": return "本机正在使用"
-        default: return "可进入"
+    private func tabButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        let p = model.p
+        return Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? .white : p.sub)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(active ? p.accent : p.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(active ? Color.clear : p.line, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 流动脚夫：进入即展示花名卡片（A2/A3/A4/A9）
+
+    private var flowSection: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 12) {
+            if !model.cfgError.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(tr("身份核验配置加载失败", "身分核驗設定載入失敗", "Failed to load verification settings"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(p.red)
+                    Text(model.cfgError).font(.system(size: 12)).foregroundColor(p.sub)
+                    Button {
+                        Task { await model.retryLoadConfig() }
+                    } label: {
+                        Text(tr("重试", "重試", "Retry"))
+                    }
+                    .buttonStyle(SecondaryButtonStyle(bg: p.field, line: p.line, fg: p.text, small: true))
+                    .frame(width: 100)
+                }
+                .card(p)
+            }
+
+            Text(model.roleNote)
+                .font(.system(size: 13))
+                .foregroundColor(p.sub)
+                .lineSpacing(3)
+
+            if !model.roleMessage.isEmpty {
+                BannerView(text: model.roleMessage, color: p.accent)
+            }
+
+            if model.slotsLoading && model.slots.isEmpty {
+                HStack { ProgressView().tint(p.accent); Text(tr("正在加载花名…", "正在載入花名…", "Loading names…")).foregroundColor(p.sub).font(.system(size: 13)) }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+            } else if model.slots.isEmpty {
+                VStack(spacing: 10) {
+                    Text(model.slotsError.isEmpty ? tr("当前没有可选花名", "目前沒有可選花名", "No names available") : model.slotsError)
+                        .font(.system(size: 13))
+                        .foregroundColor(p.sub)
+                    Button {
+                        Task { await model.loadSlots() }
+                    } label: {
+                        Text(tr("刷新花名", "重新整理花名", "Refresh"))
+                    }
+                    .buttonStyle(SecondaryButtonStyle(bg: p.card, line: p.line, fg: p.text, small: true))
+                    .frame(width: 120)
+                }
+                .frame(maxWidth: .infinity)
+                .card(p)
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(model.slots, id: \.name) { slot in
+                        slotCard(slot)
+                    }
+                }
+                if model.roleBusy {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(p.accent)
+                        Text(tr("正在提交…", "正在提交…", "Submitting…")).font(.system(size: 13)).foregroundColor(p.sub)
+                    }
+                }
+            }
         }
     }
 
-    private func slotBadge(_ slot: RiderSlot) -> String {
-        if slot.isMine || slot.state == "self" { return "当前" }
-        if slot.isAvailable { return "可用" }
-        return "占用中"
+    private func slotCard(_ slot: RiderSlot) -> some View {
+        let p = model.p
+        let mine = slot.isMine || slot.state == "self"
+        let free = slot.isAvailable || mine
+        let badgeText: String = mine
+            ? tr("本机占用 · 点击继续", "本機佔用 · 點擊繼續", "This device · tap to continue")
+            : (slot.isAvailable
+                ? tr("可接单", "可接單", "Available")
+                : (slot.occupiedBy == "active" ? tr("在线占用", "線上佔用", "In use") : tr("等待审核", "等待審核", "Pending")))
+        let badgeColor: Color = mine ? p.accent : (slot.isAvailable ? p.green : (slot.occupiedBy == "active" ? p.red : p.blue))
+
+        return Button {
+            model.selectSlot(slot)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(slot.name)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(free ? p.text : p.sub)
+                    Spacer()
+                    Pill(text: badgeText, color: badgeColor)
+                }
+                if !slot.isAvailable && !mine {
+                    if slot.remainingSeconds > 0 {
+                        Text(tr("约剩 \(slot.remainingSeconds) 秒释放", "約剩 \(slot.remainingSeconds) 秒釋放", "About \(slot.remainingSeconds)s left"))
+                            .font(.system(size: 12))
+                            .foregroundColor(p.sub)
+                    }
+                    if !slot.notice.isEmpty {
+                        Text(slot.notice).font(.system(size: 12)).foregroundColor(p.sub)
+                    }
+                } else if !slot.notice.isEmpty {
+                    Text(slot.notice).font(.system(size: 12)).foregroundColor(p.sub)
+                }
+            }
+            .card(p)
+            .opacity(free ? 1.0 : 0.65)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.roleBusy)
     }
 
-    private func slotColor(_ slot: RiderSlot) -> Color {
-        if slot.isMine || slot.state == "self" { return .brandBlue }
-        return slot.isAvailable ? .brandGreen : .textSub
+    // MARK: - 固定账号（A1/A6/A7/A8）
+
+    private var fixedSection: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 12) {
+            if !model.fixedNotice.isEmpty {
+                BannerView(text: model.fixedNotice, color: p.accent)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                FieldBox(title: tr("固定账号（邮箱/账号）", "固定帳號（信箱/帳號）", "Fixed account (email/account)"), text: $model.account, keyboard: .emailAddress, placeholder: "name@example.com")
+                FieldBox(title: tr("密码", "密碼", "Password"), text: $model.password, secure: true, placeholder: "••••••••")
+                Button {
+                    Task { await model.doFixedLogin() }
+                } label: {
+                    if model.busy {
+                        ProgressView().tint(.white)
+                    } else {
+                        Text(tr("登录并直接进入", "登入並直接進入", "Sign in"))
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle(color: p.accent, disabled: model.busy))
+                .disabled(model.busy)
+
+                Text(tr("固定账号登录成功后直接进入任务页，无需选择花名。忘记密码请联系管理员重置。",
+                        "固定帳號登入成功後直接進入任務頁，無需選擇花名。忘記密碼請聯絡管理員重設。",
+                        "A fixed account goes straight to Tasks after sign-in. Contact the admin to reset a forgotten password."))
+                    .font(.system(size: 12))
+                    .foregroundColor(p.sub)
+                    .lineSpacing(2)
+            }
+            .card(p)
+        }
     }
 }
