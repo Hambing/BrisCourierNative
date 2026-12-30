@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 private struct ReasonOption: Identifiable {
     let id: String

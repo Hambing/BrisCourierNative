@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 struct RootView: View {
     @EnvironmentObject var model: AppModel

@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 import AVFoundation
 
 final class ScannerEngine: NSObject, ObservableObject, AVCaptureMetadataOutputObjectsDelegate {

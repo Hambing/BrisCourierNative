@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 private enum ConfirmAction: Identifiable {
     case logout

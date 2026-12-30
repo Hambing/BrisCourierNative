@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 struct MainTabView: View {
     @EnvironmentObject var model: AppModel

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Shared
 
 extension CourierOrder {
     var outForDelivery: Bool { status == "out_delivery" }

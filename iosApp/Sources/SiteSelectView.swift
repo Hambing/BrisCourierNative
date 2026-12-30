@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 struct SiteSelectView: View {
     @EnvironmentObject var model: AppModel
