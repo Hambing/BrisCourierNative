@@ -60,7 +60,7 @@ struct DeliverSheet: View {
                     .font(.system(size: 13))
                     .foregroundColor(.textSub)
 
-                if order.cash {
+                if order.isCash {
                     BannerView(text: "现金单：需拍摄现金收款凭证照片，金额 $\(String(format: "%.2f", order.total))", color: .brandAccent)
                 }
 
@@ -77,7 +77,7 @@ struct DeliverSheet: View {
                 }
 
                 photoSection(
-                    title: order.cash ? "送达照片（至少 1 张）" : "送达照片（至少 1 张）",
+                    title: order.isCash ? "送达照片（至少 1 张）" : "送达照片（至少 1 张）",
                     thumbs: deliveryThumbs,
                     onAdd: {
                         menuForCash = false
@@ -91,7 +91,7 @@ struct DeliverSheet: View {
                     }
                 )
 
-                if order.cash {
+                if order.isCash {
                     photoSection(
                         title: "现金收款凭证（至少 1 张）",
                         thumbs: cashThumbs,
@@ -211,7 +211,7 @@ struct DeliverSheet: View {
             errorText = "请至少拍摄 1 张送达照片"
             return
         }
-        if order.cash && cashPhotos.isEmpty {
+        if order.isCash && cashPhotos.isEmpty {
             errorText = "现金单需拍摄 1 张现金收款凭证照片"
             return
         }

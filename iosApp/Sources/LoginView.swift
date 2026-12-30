@@ -171,7 +171,7 @@ struct LoginView: View {
             }
             ForEach(model.slots, id: \.name) { slot in
                 Button(action: {
-                    if slot.available || slot.mine {
+                    if slot.isAvailable || slot.isMine {
                         Task { await model.submitName(slot.name) }
                     }
                 }) {
@@ -192,14 +192,14 @@ struct LoginView: View {
                     .card()
                 }
                 .buttonStyle(PlainButtonStyle())
-                .disabled(!slot.available && !slot.mine)
+                .disabled(!slot.isAvailable && !slot.isMine)
             }
         }
     }
 
     private func slotSubtitle(_ slot: RiderSlot) -> String {
         if !slot.notice.isEmpty { return slot.notice }
-        if slot.mine { return "本机正在使用" }
+        if slot.isMine { return "本机正在使用" }
         switch slot.state {
         case "occupied": return "被占用，剩余 \(slot.remainingSeconds / 60) 分钟"
         case "self": return "本机正在使用"
@@ -208,13 +208,13 @@ struct LoginView: View {
     }
 
     private func slotBadge(_ slot: RiderSlot) -> String {
-        if slot.mine || slot.state == "self" { return "当前" }
-        if slot.available { return "可用" }
+        if slot.isMine || slot.state == "self" { return "当前" }
+        if slot.isAvailable { return "可用" }
         return "占用中"
     }
 
     private func slotColor(_ slot: RiderSlot) -> Color {
-        if slot.mine || slot.state == "self" { return .brandBlue }
-        return slot.available ? .brandGreen : .textSub
+        if slot.isMine || slot.state == "self" { return .brandBlue }
+        return slot.isAvailable ? .brandGreen : .textSub
     }
 }

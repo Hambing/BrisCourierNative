@@ -1,6 +1,12 @@
 package me.happin.briscourier.shared
 
-/** 统一业务异常：code 供上层分流（URL_ACCESS / 鉴权过期 / 业务错误 / 网络错误），message 可直接展示。 */
+/**
+ * 共享层数据模型。
+ * 约定：布尔属性统一以 is 开头（ObjC/Swift 导出命名稳定，避免 is 前缀推断歧义）；
+ * 所有构造参数均为位置/具名明确，Swift 侧只读访问。
+ */
+
+/** 统一业务异常：code 供上层分流（URL_ACCESS / SESSION / SUSPENDED / 业务错误 / 网络错误），message 可直接展示。 */
 class CourierException(
     val code: String,
     message: String,
@@ -24,55 +30,55 @@ class UrlAccessState(
     val stage: String,
     val message: String,
     val referenceCode: String,
-    val allowed: Boolean,
+    val isAllowed: Boolean,
     val label: String,
 )
 
 class UrlAccessResult(
-    val allowed: Boolean,
+    val isAllowed: Boolean,
     val stage: String,
     val message: String,
-    val blocked: Boolean,
+    val isBlocked: Boolean,
 )
 
 class FixedSession(
-    val authenticated: Boolean,
+    val isAuthenticated: Boolean,
     val rider: String,
     val account: String,
     val rememberHours: Int,
     val expiresAt: String,
     val code: String,
     val detail: String,
-    val expired: Boolean,
+    val isExpired: Boolean,
 )
 
 class VerificationConfig(
-    val verificationRequired: Boolean,
-    val selfieEnabled: Boolean,
-    val allowDuplicate: Boolean,
+    val isVerificationRequired: Boolean,
+    val isSelfieEnabled: Boolean,
+    val isAllowDuplicate: Boolean,
     val pendingLeaseMinutes: Int,
     val activeLeaseHours: Int,
     val fixedRetentionHours: Int,
-    val testMode: Boolean,
+    val isTestMode: Boolean,
 )
 
 class RiderSlot(
     val name: String,
-    val available: Boolean,
+    val isAvailable: Boolean,
     val state: String,
-    val mine: Boolean,
+    val isMine: Boolean,
     val remainingSeconds: Int,
     val notice: String,
 )
 
 class RiderAvailability(
     val riders: List<RiderSlot>,
-    val allowDuplicate: Boolean,
+    val isAllowDuplicate: Boolean,
     val pollSeconds: Int,
 )
 
 class VerificationStatus(
-    val found: Boolean,
+    val isFound: Boolean,
     val status: String,
     val riderName: String,
     val expiresAt: String,
@@ -91,18 +97,17 @@ class CourierOrder(
     val postcode: String,
     val payMethod: String,
     val total: Double,
-    val cash: Boolean,
+    val isCash: Boolean,
     val note: String,
-    val deferred: Boolean,
-    val redeliveryReady: Boolean,
-    val priority: Boolean,
+    val isDeferred: Boolean,
+    val isRedeliveryReady: Boolean,
+    val isPriority: Boolean,
     val timeSlot: String,
     val deliveryMethod: String,
     val createdAt: String,
     val deliveredAt: String,
     val destLat: Double,
     val destLng: Double,
-    val hasCoord: Boolean,
     val deliveryDate: String,
 ) {
     val fullAddress: String
@@ -114,12 +119,10 @@ class CourierOrder(
                 else -> tail
             }
         }
-
-    /** out_delivery / assigned / delivered / completed 等，供界面着色与可用操作判断。 */
 }
 
 class DutyInfo(
-    val online: Boolean,
+    val isOnline: Boolean,
     val status: String,
     val note: String,
 )
@@ -127,7 +130,7 @@ class DutyInfo(
 class BundleData(
     val rider: String,
     val ownerId: String,
-    val fixedAccount: Boolean,
+    val isFixedAccount: Boolean,
     val serverDate: String,
     val fixedRetentionHours: Int,
     val heartbeatSeconds: Int,
@@ -139,7 +142,7 @@ class BundleData(
 )
 
 class OpResult(
-    val ok: Boolean,
+    val isOk: Boolean,
     val code: String,
     val message: String,
     val rawJson: String,

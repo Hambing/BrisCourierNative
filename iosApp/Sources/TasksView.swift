@@ -211,19 +211,19 @@ struct TasksView: View {
             }
 
             HStack(spacing: 6) {
-                if order.cash {
+                if order.isCash {
                     tag("现金单 $\(String(format: "%.2f", order.total))", .brandRed)
                 }
-                if order.priority {
+                if order.isPriority {
                     tag("加急", .brandAccent)
                 }
                 if !order.timeSlot.isEmpty {
                     tag(order.timeSlot, .brandBlue)
                 }
-                if order.deferred {
+                if order.isDeferred {
                     tag("已暂缓", .textSub)
                 }
-                if order.redeliveryReady {
+                if order.isRedeliveryReady {
                     tag("可重派", .brandGreen)
                 }
             }

@@ -152,3 +152,33 @@
    - 网关是否同意加方案 B 的 JSON 握手端点（只加不改现有页面行为）；
    - 导航引导文案是“原生各写一套”还是“迁到服务端返回 `guide`”（推荐后者，需 Core 模块加字段）；
    - 阶段 1 范围按 `02-page-feature-flow.md` 第 3 节的 P1 列表（Splash/授权等待/登录核验/任务/扫码/拍照凭证/我的基础）开工。
+---
+
+## 6. 落地记录（2026-12-30：方案 B 已实现 + 阶段 1 iOS 原生）
+
+> 节标题以上为阶段 0 核对结论；以下为实际落地状态，以代码为准。
+
+### 6.1 网关原生 JSON 握手（已完成，Happin.Depoter 提交 `03d018f`，分支 `feat/packer`）
+
+- `POST {site}/__depoter/url-access/app/start`，body `{ "path": "/brisstore/api/courier/bundle", "label": "脚夫原生iOS-<姓名>" }`（≤4096 字节）。
+  - 放行：`{ ok:true, allowed:true, stage:"granted"|"exempt"|"disabled"|"unrestricted"|"whitelist" }`
+  - 需 PoW：`{ ok:true, allowed:false, stage:"challenge", challenge:{ token, bits, verifyPath:"/__depoter/url-access/app/verify" }, pollMs }`
+  - 待管理员授权：`{ ok:true, allowed:false, stage:"pending", statusToken, referenceCode, label, pollMs }`
+  - 黑名单：`{ ok:true, allowed:false, stage:"blocked", code:"url_access_blacklisted" }`
+  - IP 模式：`stage:"ip_pending"`
+- `POST {site}/__depoter/url-access/app/verify`，body `{ token, answer, label?, path? }`；校验通过下发 `__depoter_ua_vid` 并返回 `pending`（或直接 `allowed:true`）；失败 400 `{ ok:false, code:"challenge_failed" }`。
+- 轮询：`GET {site}/__depoter/url-access/status?token=<statusToken>`（沿用 H5 端点）；放行时下发 `__depoter_ua_pass` + `__depoter_ua_vid`。
+- PoW：`Fnv1a32(token + ":" + answer)`（UTF-8，初值 2166136261，乘 16777619，uint32 溢出），`answer ∈ [0,100000000]`，低 `bits` 位为 0；token 有效期 ±300s。
+- `BotDefenseMiddleware` / `ProtectionPipelineController` 已将两个新端点加入“始终可达”豁免（仍走 Bot 评分之外的其它防护）。
+- 后台待放行列表展示的标签即 `label`（“脚夫原生iOS-姓名”）。
+
+### 6.2 Core 导航引导服务端化（已完成，提交 `01f31cc`）
+
+- `nav/route` 响应新增 `ok:true` + `guide{version,totalM,totalDur,steps[]}`（三语文案 zh/zhHant/en、dist/dur/startM/endM、loc、lane）。
+- `nav/progress` 的 body 可带 `alongM`，返回 `guide = { available, stepIndex, totalSteps, type, modifier, name, text, stepDistM, remainingM, arriveInM, lane, next }`。
+
+### 6.3 原生 iOS 阶段 1（BrisCourierNative 仓库 main）
+
+- `shared`（KMP commonMain，`me.happin.briscourier.shared`）：`CourierClient`（Ktor，URL 受控握手 + 业务接口 + 统一 `CourierException`）、`CookieJar`（按 host 持久化 `__depoter_ua_vid/__depoter_ua_pass/bris_courier*`）、`Pow`（FNV-1a 32 位求解/校验）、`Models`、`Sites`。
+- `iosApp`（SwiftUI，iOS 15+）：站点选择 → 等待授权页（授权编号可复制，自动轮询放行）→ 固定账号登录 / 游客花名 → 等待管理员批准花名 → 任务列表（取货 / 已到达 / 送达含送达照+现金收款照 / 未送达暂缓）→ 扫码取货（AVFoundation，支持手电筒与手动输入）→ 我的（退出花名 / 清除本机身份 / 切换站点）。
+- 构建：GitHub Actions `.github/workflows/ios.yml`（macos-latest，XcodeGen + xcodebuild unsigned archive，产物 `BrisCourier-unsigned.ipa`）。

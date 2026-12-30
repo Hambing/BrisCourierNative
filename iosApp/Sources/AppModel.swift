@@ -131,14 +131,14 @@ final class AppModel: ObservableObject {
             guard let self = self else { return }
             do {
                 let res = try await self.client.ensureUrlAccess(userName: self.riderName, onState: { st in
-                    DispatchQueue.main.async {
+                    Task { @MainActor in
                         self.urlStage = st.stage
                         self.urlMessage = st.message
                         self.urlCode = st.referenceCode
                     }
                 })
                 if Task.isCancelled { return }
-                if res.allowed {
+                if res.isAllowed {
                     self.urlStage = res.stage
                     self.urlMessage = "已授权，正在进入…"
                     await self.afterAccess()
@@ -161,13 +161,13 @@ final class AppModel: ObservableObject {
         banner = nil
         do {
             let sess = try await client.fixedSession()
-            if sess.authenticated {
+            if sess.isAuthenticated {
                 if !sess.account.isEmpty { account = sess.account }
                 if !sess.rider.isEmpty { riderName = sess.rider }
             }
             let cfg = try await client.verificationConfig()
-            verificationRequired = cfg.verificationRequired
-            if sess.authenticated || !cfg.verificationRequired {
+            verificationRequired = cfg.isVerificationRequired
+            if sess.isAuthenticated || !cfg.isVerificationRequired {
                 if let b = try? await client.bundle() {
                     applyBundle(b)
                     phase = .main
@@ -176,7 +176,7 @@ final class AppModel: ObservableObject {
                 }
             }
             phase = .login
-            if sess.authenticated {
+            if sess.isAuthenticated {
                 await loadSlots()
             }
         } catch {
@@ -300,7 +300,7 @@ final class AppModel: ObservableObject {
 
     func applyBundle(_ b: BundleData) {
         bundle = b
-        dutyOn = b.duty.online
+        dutyOn = b.duty.isOnline
         if !b.rider.isEmpty { riderName = b.rider }
         lastRefresh = Date()
     }

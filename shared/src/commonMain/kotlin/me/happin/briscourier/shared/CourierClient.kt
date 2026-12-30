@@ -349,25 +349,25 @@ class CourierClient internal constructor(
             val code = obj.str("code").ifBlank { obj.str("error") }
             if (code == "URL_ACCESS" || code.startsWith("user_access")) throw CourierException("URL_ACCESS", "需要网关授权", status, true)
             return FixedSession(
-                authenticated = false,
+                isAuthenticated = false,
                 rider = obj.str("rider"),
                 account = obj.str("account"),
                 rememberHours = obj.int("rememberHours", 0),
                 expiresAt = obj.str("expiresAt"),
                 code = code,
                 detail = obj.str("detail").ifBlank { obj.str("message") },
-                expired = obj.bool("expired") || code == "FIXED_REMEMBER_EXPIRED" || code == "FIXED_SESSION_INVALID" || code == "FIXED_COOKIE_MISSING",
+                isExpired = obj.bool("expired") || code == "FIXED_REMEMBER_EXPIRED" || code == "FIXED_SESSION_INVALID" || code == "FIXED_COOKIE_MISSING",
             )
         }
         return FixedSession(
-            authenticated = obj.bool("authenticated"),
+            isAuthenticated = obj.bool("authenticated"),
             rider = obj.str("rider"),
             account = obj.str("account"),
             rememberHours = obj.int("rememberHours", 0),
             expiresAt = obj.str("expiresAt"),
             code = obj.str("code"),
             detail = obj.str("detail"),
-            expired = obj.bool("expired"),
+            isExpired = obj.bool("expired"),
         )
     }
 
@@ -381,14 +381,14 @@ class CourierClient internal constructor(
         }
         val obj = apiPost("fixed/login", body)
         return FixedSession(
-            authenticated = obj.bool("authenticated", obj.bool("ok")),
+            isAuthenticated = obj.bool("authenticated", obj.bool("ok")),
             rider = obj.str("rider"),
             account = obj.str("account"),
             rememberHours = obj.int("rememberHours", 0),
             expiresAt = obj.str("expiresAt"),
             code = "",
             detail = obj.str("detail"),
-            expired = false,
+            isExpired = false,
         )
     }
 
@@ -396,13 +396,13 @@ class CourierClient internal constructor(
     suspend fun verificationConfig(): VerificationConfig {
         val obj = apiGet("verification-config")
         return VerificationConfig(
-            verificationRequired = obj.bool("verificationRequired", true),
-            selfieEnabled = obj.bool("selfieEnabled"),
-            allowDuplicate = obj.bool("allowDuplicateVerification"),
+            isVerificationRequired = obj.bool("verificationRequired", true),
+            isSelfieEnabled = obj.bool("selfieEnabled"),
+            isAllowDuplicate = obj.bool("allowDuplicateVerification"),
             pendingLeaseMinutes = obj.int("pendingLeaseMinutes", 30),
             activeLeaseHours = obj.int("activeLeaseHours", 12),
             fixedRetentionHours = obj.int("fixedCourierRetentionHours", 0),
-            testMode = obj.bool("testMode"),
+            isTestMode = obj.bool("testMode"),
         )
     }
 
@@ -413,16 +413,16 @@ class CourierClient internal constructor(
         val riders = obj.arr("riders")?.objects()?.map { r ->
             RiderSlot(
                 name = r.str("name"),
-                available = r.bool("available"),
+                isAvailable = r.bool("available"),
                 state = r.str("state"),
-                mine = r.bool("isSelf"),
+                isMine = r.bool("isSelf"),
                 remainingSeconds = r.int("remainingSeconds", 0),
                 notice = r.str("notice"),
             )
         } ?: emptyList()
         return RiderAvailability(
             riders = riders,
-            allowDuplicate = obj.bool("allowDuplicateVerification"),
+            isAllowDuplicate = obj.bool("allowDuplicateVerification"),
             pollSeconds = obj.int("pollSeconds", 10).coerceIn(3, 60),
         )
     }
@@ -442,7 +442,7 @@ class CourierClient internal constructor(
         val row = obj.obj("verification") ?: obj.takeIf { it.str("status").isNotBlank() || it.str("rider_name").isNotBlank() }
             ?: return VerificationStatus(false, obj.str("status"), "", "", obj.str("note"))
         return VerificationStatus(
-            found = row.str("status").isNotBlank(),
+            isFound = row.str("status").isNotBlank(),
             status = row.str("status"),
             riderName = row.str("rider_name"),
             expiresAt = row.str("expires_at"),
@@ -470,7 +470,7 @@ class CourierClient internal constructor(
         val obj = apiPost("verification", body)
         val row = obj.obj("verification") ?: obj
         return VerificationStatus(
-            found = true,
+            isFound = true,
             status = row.str("status").ifBlank { "pending" },
             riderName = row.str("rider_name").ifBlank { riderName },
             expiresAt = row.str("expires_at"),
@@ -507,12 +507,12 @@ class CourierClient internal constructor(
         return BundleData(
             rider = obj.str("rider"),
             ownerId = obj.str("ownerId"),
-            fixedAccount = obj.bool("fixed"),
+            isFixedAccount = obj.bool("fixed"),
             serverDate = obj.str("serverDate"),
             fixedRetentionHours = obj.int("fixedRetentionHours"),
             heartbeatSeconds = sp?.int("heartbeatSeconds", 60)?.takeIf { it > 0 } ?: 60,
             refreshSeconds = sp?.int("refreshSeconds", 20)?.takeIf { it > 0 } ?: 20,
-            duty = DutyInfo(online = dutyStatus == "online", status = dutyStatus, note = dutyObj?.str("note") ?: ""),
+            duty = DutyInfo(isOnline = dutyStatus == "online", status = dutyStatus, note = dutyObj?.str("note") ?: ""),
             verificationStatus = obj.obj("verification")?.str("status") ?: "",
             orders = ordered,
             rawJson = obj.toString(),
@@ -535,18 +535,17 @@ class CourierClient internal constructor(
             postcode = o.str("postcode"),
             payMethod = o.str("pay_method"),
             total = o.dbl("total", 0.0),
-            cash = flags?.bool("cash") == true,
+            isCash = flags?.bool("cash") == true,
             note = o.str("notes").ifBlank { o.str("customerNote") },
-            deferred = o.bool("deferred"),
-            redeliveryReady = o.bool("redeliveryReady"),
-            priority = flags?.bool("priority") == true,
+            isDeferred = o.bool("deferred"),
+            isRedeliveryReady = o.bool("redeliveryReady"),
+            isPriority = flags?.bool("priority") == true,
             timeSlot = o.str("time_slot"),
             deliveryMethod = o.str("delivery_method"),
             createdAt = o.str("created_at"),
             deliveredAt = o.str("delivered_at"),
             destLat = lat,
             destLng = lng,
-            hasCoord = lat != 0.0 || lng != 0.0,
             deliveryDate = o.str("deliveryDate"),
         )
     }
@@ -650,7 +649,7 @@ class CourierClient internal constructor(
         val (status, obj) = call(path, HttpMethod.Post, body)
         if (status in 200..299 && obj.bool("ok")) {
             return OpResult(
-                ok = true,
+                isOk = true,
                 code = "",
                 message = obj.str("message").ifBlank { obj.str("detail") },
                 rawJson = obj.toString(),
