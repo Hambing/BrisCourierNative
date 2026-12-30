@@ -203,7 +203,7 @@ final class AppModel: ObservableObject {
     var defaultCurrency: String { bundle?.defaultCurrency ?? "AUD" }
     var isFixedAccount: Bool { bundle?.isFixed ?? false }
     var serverDate: String { bundle?.serverDate ?? "" }
-    var cookieCount: Int { client.cookieCount }
+    var cookieCount: Int { Int(client.cookieCount) }
 
     func fmtMoney(_ amount: Double, _ currency: String = "") -> String {
         Money.fmt(amount, currency.isEmpty ? defaultCurrency : currency, fallback: defaultCurrency)
@@ -328,7 +328,7 @@ final class AppModel: ObservableObject {
             }
             if !sess.code.isEmpty, sess.code.hasPrefix("FIXED_") {
                 fixedNotice = fixedSessionMessage(code: sess.code, detail: sess.detail,
-                                                  retention: sess.rememberHours > 0 ? sess.rememberHours : (bundle?.fixedRetentionHours ?? 0))
+                                                  retention: Int(sess.rememberHours) > 0 ? Int(sess.rememberHours) : (bundle?.fixedRetentionHours ?? 0))
                 loginTab = .fixed
                 account = rememberedAccount
                 phase = .login
@@ -1059,7 +1059,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - 送达（B7）
 
-    func deliverCard(_ card: STaskCard, handover: String, note: String, deliveryPhotos: [String], cashPhotos: [String]) async -> (Bool, String) {
+    func deliverCard(card: STaskCard, handover: String, note: String, deliveryPhotos: [String], cashPhotos: [String]) async -> (Bool, String) {
         let pk = card.pkg
         guard let primary = primaryOf(card) else { return (false, tr("订单数据缺失", "訂單資料缺失", "Order data missing")) }
         let orderNo = pk?.primaryOrderNo.isEmpty == false ? (pk?.primaryOrderNo ?? primary.orderNo) : primary.orderNo
@@ -1190,7 +1190,7 @@ final class AppModel: ObservableObject {
 
     var undeliveredQueueCount: Int { loadUndelivQueue().count }
 
-    func undeliverCard(_ card: STaskCard, reason: String, note: String, photoDataUrl: String) async -> (Bool, String) {
+    func undeliverCard(card: STaskCard, reason: String, note: String, photoDataUrl: String) async -> (Bool, String) {
         guard let primary = primaryOf(card) else { return (false, tr("订单数据缺失", "訂單資料缺失", "Order data missing")) }
         let pk = card.pkg
         let orderNo = pk?.primaryOrderNo.isEmpty == false ? (pk?.primaryOrderNo ?? primary.orderNo) : primary.orderNo
