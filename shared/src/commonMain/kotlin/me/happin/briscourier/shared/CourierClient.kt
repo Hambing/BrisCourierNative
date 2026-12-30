@@ -786,14 +786,14 @@ class CourierClient internal constructor(
         return postOp("proof", body)
     }
 
-    /** 通用原始 GET：用于 rules、nav/*、traffic/*、customer-locations、arrival-notice 等自带业务信封的接口。2xx 返回原始 JSON 文本，非 2xx 抛 CourierException。 */
+    /** 通用原始 GET：用于 rules、nav 系列、traffic 系列、customer-locations、arrival-notice 等自带业务信封的接口。2xx 返回原始 JSON 文本，非 2xx 抛 CourierException。 */
     @Throws(CourierException::class, CancellationException::class)
     suspend fun getRaw(path: String, query: Map<String, String>): String {
         val r = raw(HttpMethod.Get, path, query = query)
         return rawBody(r)
     }
 
-    /** 通用原始 POST（JSON 文本入参）：用于 nav/*、traffic/plan、arrival-notice/* 等。2xx 返回原始 JSON 文本。 */
+    /** 通用原始 POST（JSON 文本入参）：用于 nav 系列、traffic/plan、arrival-notice 等。2xx 返回原始 JSON 文本。 */
     @Throws(CourierException::class, CancellationException::class)
     suspend fun postRaw(path: String, bodyJson: String): String {
         val r = raw(HttpMethod.Post, path, jsonBody = bodyJson)
