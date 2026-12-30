@@ -77,9 +77,11 @@
 
 - [x] V-1 shared 单测通过（`:shared:testDebugUnitTest`）
   - 证据：2026-12-30 本地 `BUILD SUCCESSFUL`（修 Kotlin KDoc 中 `/*` 触发嵌套注释问题后通过）。
-- [ ] V-2 GitHub Actions iOS 构建归档通过
-- [ ] V-3 IPA 下载到 `artifacts/BrisCourierNative/2.3.0/`
-- [ ] V-4 逐项回填本台账 + 汇报
+- [x] V-2 GitHub Actions iOS 构建归档通过
+  - 证据：run `52792730704`（commit `bcb7110`，runner 改为 `macos-15` 后一次通过；此前 `macos-latest` 两次 15 分钟无 runner 被平台取消，非编译失败）。步骤：Shared.framework → xcodegen → Archive(unsigned) → Package unsigned IPA → upload-artifact 全部 success。
+- [x] V-3 IPA 下载到 `artifacts/BrisCourierNative/2.3.0/`
+  - 证据：`artifacts/BrisCourierNative/2.3.0/BrisCourier-unsigned.ipa`（2,137,604 字节，artifact `bris-courier-ios-unsigned-ipa` id `18258193281`）。
+- [x] V-4 逐项回填本台账 + 汇报
 
 ## 与网页端的已知差异说明（iOS 平台限制）
 
