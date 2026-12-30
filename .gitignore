@@ -1,0 +1,9 @@
+.gradle/
+build/
+**/build/
+local.properties
+.kotlin/
+xcuserdata/
+iosApp/*.xcodeproj/
+iosApp/build/
+.DS_Store

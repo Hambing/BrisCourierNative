@@ -1,0 +1,92 @@
+name: iOS Unsigned IPA
+
+# 触发：push main 或手动 workflow_dispatch
+# 产物：unsigned IPA（artifact: bris-courier-ios-unsigned-ipa），供免费自签/企业签名侧使用
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'shared/**'
+      - 'iosApp/**'
+      - 'gradle/**'
+      - '*.kts'
+      - 'gradle.properties'
+      - '.github/workflows/ios.yml'
+
+concurrency:
+  group: briscourier-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode (latest stable on runner)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show Xcode / toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          sw_vers
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Kotlin/Native toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-2.5.0-macos-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Build Shared.framework (iosArm64 Release)
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-daemon --stacktrace
+          ls -la shared/build/bin/iosArm64/releaseFramework/
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: iosApp
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          ls -la
+
+      - name: Archive (unsigned)
+        working-directory: iosApp
+        run: |
+          set -euo pipefail
+          xcodebuild -project BrisCourierNative.xcodeproj -scheme BrisCourierNative -configuration Release \
+            -sdk iphoneos -derivedDataPath build/DerivedData \
+            -archivePath build/App.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS=""
+
+      - name: Package unsigned IPA
+        working-directory: iosApp
+        run: |
+          set -euo pipefail
+          mkdir -p build/ipa/Payload
+          cp -R build/App.xcarchive/Products/Applications/BrisCourier.app build/ipa/Payload/
+          (cd build/ipa && zip -qry BrisCourier-unsigned.ipa Payload)
+          ls -lh build/ipa/BrisCourier-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bris-courier-ios-unsigned-ipa
+          path: iosApp/build/ipa/BrisCourier-unsigned.ipa
