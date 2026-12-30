@@ -18,10 +18,10 @@ func handoverLabel(_ code: String) -> String {
 
 func undeliverReasons() -> [(code: String, label: String)] {
     [
-        ("customer_absent", tr("客户不在家", "客戶不在家", "Customer absent")),
-        ("phone_unreachable", tr("电话无法接通", "電話無法接通", "Phone unreachable")),
-        ("no_access", tr("无法进入", "無法進入", "No access")),
-        ("reschedule", tr("客户要求改期", "客戶要求改期", "Customer rescheduled")),
+        ("customer_absent", tr("客人不在/无人应答", "客人不在/無人應答", "Customer not home / no answer")),
+        ("phone_unreachable", tr("电话无人接", "電話無人接", "Phone not answered")),
+        ("no_access", tr("地址无法进入", "地址無法進入", "Cannot access address")),
+        ("reschedule", tr("客人要求改时间", "客人要求改時間", "Customer asked to reschedule")),
         ("other", tr("其他", "其他", "Other")),
     ]
 }
@@ -177,12 +177,12 @@ struct PhotoAttachRow: View {
         }
         .sheet(isPresented: $showCamera) {
             ImagePicker(sourceType: .camera) { img in
-                if let d = ImageUtil.dataUrl(img, maxSide: 1280, quality: 0.62) { photos.append(d) }
+                if let d = ImageUtil.dataUrl(img, maxSide: 1200, quality: 0.68) { photos.append(d) }
             }
         }
         .sheet(isPresented: $showLibrary) {
             ImagePicker(sourceType: .photoLibrary) { img in
-                if let d = ImageUtil.dataUrl(img, maxSide: 1280, quality: 0.62) { photos.append(d) }
+                if let d = ImageUtil.dataUrl(img, maxSide: 1200, quality: 0.68) { photos.append(d) }
             }
         }
     }

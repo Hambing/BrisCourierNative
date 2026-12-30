@@ -629,6 +629,15 @@ final class SBundle {
         orders.filter { $0.isFinished }.reduce(0) { $0 + $1.proofDeliveryCount }
     }
 
+    /// P1-26 我的页统计口径（全部已完成订单数 / 全部签收凭证数）
+    var allFinishedOrderCount: Int {
+        orders.filter { $0.isFinished }.count
+    }
+
+    var allSignedPhotoCount: Int {
+        orders.filter { $0.isFinished }.reduce(0) { $0 + $1.proofDeliveryCount + $1.proofCashCount }
+    }
+
     var missingPhotoPackages: [SPackage] {
         packages.filter { $0.isNeedsFix }
     }

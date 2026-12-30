@@ -1,61 +1,55 @@
 import SwiftUI
+import UIKit
 
-/// C2 路线页：波次选择 → 勾选本趟 → 服务端 route/plan → 按包裹站点列表 → 手动调序同步 task-order → 开始导航
+/// 路线页（P0-9 导航中锁单 / P1-13 起点策略 / P1-14 自动保存 / P1-15 手动排序与恢复默认 / P0-8 导航前置校验）
 struct RouteView: View {
     @EnvironmentObject var model: AppModel
     @State private var waveKey: String = ""
-    @State private var selectedNos = Set<String>()
-    @State private var orderedNos: [String] = []
-    @State private var plan: SRoutePlan? = nil
-    @State private var loading = false
-    @State private var planning = false
-    @State private var errorMsg: String = ""
+    @State private var selected = Set<String>()
     @State private var manualMode = false
-    @State private var initialized = false
-    @State private var deliverTarget: STaskCard? = nil
-    @State private var undeliverTarget: STaskCard? = nil
-    @State private var showHomePromptDismissed = false
+    @State private var localOrder: [String] = []
+    @State private var plan: SRoutePlan? = nil
+    @State private var busyPlan = false
+    @State private var busyNav = false
+    @State private var err = ""
+    @State private var info = ""
+    @State private var tripSaveTask: Task<Void, Never>? = nil
+    @State private var loadedKey = ""
 
-    private var allCards: [STaskCard] { model.cards }
+    private var bundle: SBundle? { model.bundle }
+    private var nav: NavController { model.nav }
 
-    private func cardsForWave(_ key: String) -> [STaskCard] {
-        guard !key.isEmpty else { return allCards }
-        if let w = model.bundle?.waves.first(where: { $0.key == key }) {
-            let members = Set(w.memberOrderNos + w.repOrderNos)
-            return allCards.filter { c in
-                members.contains(c.rep.orderNo) || c.members.contains { members.contains($0.orderNo) }
-            }
-        }
-        return allCards
-    }
+    private var waves: [SWave] { bundle?.waves ?? [] }
 
-    private var availableCards: [STaskCard] {
-        cardsForWave(waveKey).filter { !$0.isHistoric && !$0.isFuture }
-    }
-
-    private var blockedCards: [STaskCard] {
-        cardsForWave(waveKey).filter { c in
-            if c.isFuture || c.isHistoric { return true }
-            let lat = c.pkg?.stopLat ?? c.rep.destLat
-            let lng = c.pkg?.stopLng ?? c.rep.destLng
-            if lat == 0 && lng == 0 { return true }
-            return false
+    /// 当前波次的卡片（未按手动顺序）
+    private var waveCardsRaw: [STaskCard] {
+        let cards = model.cards.filter { !$0.isHistoric }
+        guard let w = waves.first(where: { $0.key == waveKey }) else { return cards }
+        let members = Set(w.memberOrderNos + w.repOrderNos)
+        return cards.filter { c in
+            members.contains(c.rep.orderNo) || c.members.contains { members.contains($0.orderNo) }
         }
     }
 
-    private var deferredCards: [STaskCard] {
-        allCards.filter { c in
-            !c.members.allSatisfy { $0.isFinished } && (c.pkg?.isDeferred == true || c.members.contains { $0.isDeferred })
+    private var waveCards: [STaskCard] {
+        let raw = waveCardsRaw
+        if manualMode && !localOrder.isEmpty {
+            let pos = Dictionary(uniqueKeysWithValues: localOrder.enumerated().map { ($1, $0) })
+            return raw.sorted { (pos[$0.id] ?? 9999) < (pos[$1.id] ?? 9999) }
         }
+        return raw
     }
 
-    private var displayOrder: [String] {
-        if let pl = plan, !pl.orderNos.isEmpty { return pl.orderNos }
-        return orderedNos.filter { selectedNos.contains($0) }
+    private var selectedCards: [STaskCard] {
+        waveCards.filter { selected.contains($0.id) }
     }
 
-    private func card(_ no: String) -> STaskCard? {
-        allCards.first { $0.rep.orderNo == no }
+    private var unpickedSelected: [STaskCard] {
+        selectedCards.filter { !$0.members.allSatisfy { $0.isPicked } }
+    }
+
+    private var waitingConfirmSelected: [STaskCard] {
+        selectedCards.filter { ($0.pkg?.previewGroup == "deferred") && !($0.pkg?.isRedeliveryReady ?? false) }
     }
 
     var body: some View {
@@ -66,11 +60,8 @@ struct RouteView: View {
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(p.text)
                 Spacer()
-                if loading || planning {
-                    HStack(spacing: 5) {
-                        ProgressView().tint(p.accent).scaleEffect(0.8)
-                        Text(tr("规划中…", "規劃中…", "Planning…")).font(.system(size: 12)).foregroundColor(p.sub)
-                    }
+                if nav.active {
+                    Pill(text: tr("导航中", "導航中", "Navigating"), color: p.accent)
                 }
             }
             .padding(.horizontal, 14)
@@ -78,468 +69,450 @@ struct RouteView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !errorMsg.isEmpty {
-                        BannerView(text: errorMsg, color: p.red) { errorMsg = "" }
-                    }
                     waveChips
-                    selectionCard
-                    planCard
-                    deferredCard
-                    blockedCard
-                    homePromptCard
+                    if nav.active {
+                        lockedSection
+                    } else {
+                        normalSection
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 30)
             }
             .refreshable {
-                await reloadForWave(keepSelection: true)
+                await model.refreshBundle(silent: true)
+                await loadWave(force: false)
             }
         }
         .toastHost()
         .onAppear {
-            if !initialized {
-                initialized = true
-                Task {
-                    waveKey = model.bundle?.activeWaveKey ?? ""
-                    if waveKey.isEmpty { waveKey = model.bundle?.waves.first?.key ?? "" }
-                    await reloadForWave(keepSelection: false)
-                }
-            }
+            if waveKey.isEmpty { waveKey = bundle?.activeWaveKey ?? waves.first?.key ?? "" }
+            Task { await loadWave(force: true) }
         }
-        .sheet(item: $deliverTarget) { c in
-            DeliverSheet(card: c).environmentObject(model)
+        .onChange(of: waveKey) { _ in
+            Task { await loadWave(force: true) }
         }
-        .sheet(item: $undeliverTarget) { c in
-            UndeliverSheet(card: c).environmentObject(model)
+        .onDisappear {
+            tripSaveTask?.cancel()
         }
     }
 
-    // MARK: - 波次 chips
+    // MARK: - 波次切换
 
     private var waveChips: some View {
         let p = model.p
-        let waves = model.bundle?.waves ?? []
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(waves, id: \.key) { w in
                     let active = waveKey == w.key
                     Button {
-                        waveKey = w.key
-                        Task { await reloadForWave(keepSelection: false) }
+                        if !nav.active { waveKey = w.key }
                     } label: {
-                        Text(w.label)
-                            .font(.system(size: 13, weight: active ? .semibold : .regular))
-                            .foregroundColor(active ? .white : p.sub)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(active ? p.blue : p.card))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(active ? Color.clear : p.line, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-                if waves.isEmpty {
-                    Text(tr("暂无波次", "暫無波次", "No waves")).font(.system(size: 13)).foregroundColor(p.sub)
-                }
-            }
-        }
-    }
-
-    // MARK: - 本趟勾选
-
-    private var selectionCard: some View {
-        let p = model.p
-        let cards = availableCards
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(tr("本趟勾选", "本趟勾選", "This run"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(p.text)
-                Spacer()
-                Text(tr("已选 \(selectedNos.count) / \(cards.count) 包", "已選 \(selectedNos.count) / \(cards.count) 包", "\(selectedNos.count) / \(cards.count) selected"))
-                    .font(.system(size: 12))
-                    .foregroundColor(p.sub)
-            }
-            if cards.isEmpty {
-                Text(tr("当前波次没有可导航的包裹", "目前波次沒有可導航的包裹", "No navigable packages in this wave"))
-                    .font(.system(size: 13))
-                    .foregroundColor(p.sub)
-            } else {
-                HStack(spacing: 8) {
-                    ActionBtn(title: tr("全选", "全選", "Select all"), color: p.blue) {
-                        selectedNos = Set(cards.map { $0.rep.orderNo })
-                        Task { await computePlan() }
-                    }
-                    ActionBtn(title: tr("清空", "清空", "Clear"), color: p.sub) {
-                        selectedNos.removeAll()
-                        plan = nil
-                    }
-                    ActionBtn(title: tr("保存本趟", "儲存本趟", "Save run"), color: p.green, filled: true) {
-                        Task {
-                            let ok = await model.saveTripSelection(waveKey: waveKey, orderNos: orderedNos.filter { selectedNos.contains($0) })
-                            if ok { model.flash(tr("本趟已保存", "本趟已儲存", "Run saved")) } else { model.fail(tr("保存失败", "儲存失敗", "Save failed")) }
-                        }
-                    }
-                }
-                ForEach(cards) { c in
-                    let no = c.rep.orderNo
-                    let on = selectedNos.contains(no)
-                    let done = c.members.allSatisfy { $0.isFinished }
-                    Button {
-                        if on { selectedNos.remove(no) } else { selectedNos.insert(no) }
-                        Task { await computePlan() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: on ? "checkmark.square.fill" : "square")
-                                .foregroundColor(on ? p.accent : p.sub)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(packageTitle(c))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(done ? p.sub : p.text)
-                                if c.members.count > 1 {
-                                    Text(tr("合并 \(c.members.count) 单", "合併 \(c.members.count) 單", "\(c.members.count) orders"))
-                                        .font(.system(size: 11))
-                                        .foregroundColor(p.sub)
-                                }
-                            }
-                            Spacer()
-                            if done {
-                                Pill(text: tr("已送达", "已送達", "Delivered"), color: p.green)
-                            } else if c.isPendingPickup {
-                                Pill(text: tr("待取货", "待取貨", "To pick up"), color: p.accent)
-                            }
-                            if c.members.contains(where: { $0.isCash }) {
-                                Pill(text: tr("现金", "現金", "Cash"), color: p.red)
-                            }
-                        }
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .card(p)
-    }
-
-    private func packageTitle(_ c: STaskCard) -> String {
-        if let pk = c.pkg, !pk.packageNo.isEmpty { return tr("包裹 \(pk.packageNo)", "包裹 \(pk.packageNo)", "Package \(pk.packageNo)") + (c.rep.customerName.isEmpty ? "" : " · " + c.rep.customerName) }
-        return tr("订单 \(c.rep.orderNo)", "訂單 \(c.rep.orderNo)", "Order \(c.rep.orderNo)") + (c.rep.customerName.isEmpty ? "" : " · " + c.rep.customerName)
-    }
-
-    // MARK: - 路线规划结果
-
-    private var planCard: some View {
-        let p = model.p
-        let order = displayOrder
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(manualMode ? tr("手动排序路线", "手動排序路線", "Manual route") : tr("今日最优路线", "今日最優路線", "Best route today"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(p.text)
-                Spacer()
-                if let pl = plan {
-                    Text(tr("\(String(format: "%.1f", pl.km)) km · 约 \(Int(pl.minutes.rounded())) 分钟", "\(String(format: "%.1f", pl.km)) km · 約 \(Int(pl.minutes.rounded())) 分鐘", "\(String(format: "%.1f", pl.km)) km · ~\(Int(pl.minutes.rounded())) min"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(p.accent)
-                }
-            }
-            if let pl = plan, pl.longLeg {
-                BannerView(text: tr("⚠️ 本线路含长途路段，建议使用高速路线，实际耗时以导航为准。", "⚠️ 本線路含長途路段，建議使用高速路線，實際耗時以導航為準。", "⚠️ Route includes a long leg. Use the fastest route; actual time depends on navigation."), color: p.accent)
-            }
-            if order.isEmpty {
-                Text(tr("勾选本趟包裹后自动规划路线", "勾選本趟包裹後自動規劃路線", "Select packages to plan the route"))
-                    .font(.system(size: 13))
-                    .foregroundColor(p.sub)
-            } else {
-                HStack(spacing: 8) {
-                    if let pl = plan, !pl.orderNos.isEmpty {
-                        ActionBtn(title: tr("开始导航", "開始導航", "Start navigation"), color: p.green, filled: true) {
-                            Task {
-                                let r = await model.startNavigation(waveKey: waveKey, orderNos: pl.orderNos, keepOrder: manualMode)
-                                if r.0 { model.activeTab = 2 } else { model.fail(r.1) }
-                            }
-                        }
-                    }
-                    ActionBtn(title: tr("重新规划", "重新規劃", "Re-plan"), color: p.blue) {
-                        Task {
-                            if order.count > 1 && manualMode {
-                                manualMode = false
-                            }
-                            await computePlan()
-                        }
-                    }
-                }
-                ForEach(Array(order.enumerated()), id: \.offset) { idx, no in
-                    if let c = card(no) {
-                        let leg = plan?.legs.first { $0.orderNo == no }
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .top, spacing: 8) {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 24, height: 24)
-                                    .background(Circle().fill(c.members.allSatisfy { $0.isFinished } ? p.green : p.accent))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(packageTitle(c))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(c.members.allSatisfy { $0.isFinished } ? p.sub : p.text)
-                                    let addr = (c.pkg?.stopAddress.isEmpty == false ? c.pkg?.stopAddress : c.rep.fullAddress) ?? ""
-                                    Text(addr).font(.system(size: 11)).foregroundColor(p.sub).lineLimit(2)
-                                    if let lg = leg {
-                                        Text(tr("路段 \(String(format: "%.1f", lg.km)) km · 约 \(Int(lg.driveMin.rounded())) 分钟", "路段 \(String(format: "%.1f", lg.km)) km · 約 \(Int(lg.driveMin.rounded())) 分鐘", "Leg \(String(format: "%.1f", lg.km)) km · ~\(Int(lg.driveMin.rounded())) min"))
-                                            .font(.system(size: 11))
-                                            .foregroundColor(p.blue)
-                                    }
-                                }
-                                Spacer()
-                                VStack(spacing: 4) {
-                                    Button {
-                                        move(idx, -1)
-                                    } label: {
-                                        Image(systemName: "arrow.up").font(.system(size: 12)).foregroundColor(idx == 0 ? p.sub.opacity(0.4) : p.blue).frame(width: 28, height: 22)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(idx == 0)
-                                    Button {
-                                        move(idx, 1)
-                                    } label: {
-                                        Image(systemName: "arrow.down").font(.system(size: 12)).foregroundColor(idx == order.count - 1 ? p.sub.opacity(0.4) : p.blue).frame(width: 28, height: 22)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(idx == order.count - 1)
-                                }
-                            }
-                            if !c.members.allSatisfy({ $0.isFinished }) {
-                                HStack(spacing: 6) {
-                                    ActionBtn(title: tr("到达", "到達", "Arrived"), color: p.blue) {
-                                        Task {
-                                            let r = await model.arriveCard(c)
-                                            if r.0 { model.flash(r.1) } else { model.fail(r.1) }
-                                        }
-                                    }
-                                    if c.pkg?.canDeliver ?? c.members.contains(where: { $0.isOut }) {
-                                        ActionBtn(title: tr("送达", "送達", "Deliver"), color: p.green, filled: true) {
-                                            deliverTarget = c
-                                        }
-                                        ActionBtn(title: tr("暂缓", "暫緩", "Defer"), color: p.accent) {
-                                            undeliverTarget = c
-                                        }
-                                    } else if c.isPendingPickup {
-                                        ActionBtn(title: tr("取货", "取貨", "Pick up"), color: p.accent, filled: true) {
-                                            Task {
-                                                let r = await model.pickupCard(c)
-                                                if r.0 { model.flash(r.1) } else { model.fail(r.1) }
-                                            }
-                                        }
-                                    }
-                                    ActionBtn(title: tr("导航", "導航", "Nav"), color: p.blue) {
-                                        Task {
-                                            let r = await model.startNavigation(waveKey: waveKey, orderNos: [no], keepOrder: true)
-                                            if r.0 { model.activeTab = 2 } else { model.fail(r.1) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(p.field))
-                    }
-                }
-            }
-        }
-        .card(p)
-    }
-
-    // MARK: - 暂缓待处理
-
-    private var deferredCard: some View {
-        let p = model.p
-        let list = deferredCards
-        if list.isEmpty { return AnyView(EmptyView()) }
-        return AnyView(
-            VStack(alignment: .leading, spacing: 8) {
-                Text(tr("暂缓待处理（\(list.count)）", "暫緩待處理（\(list.count)）", "Deferred (\(list.count))"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(p.text)
-                ForEach(list) { c in
-                    HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(packageTitle(c)).font(.system(size: 13, weight: .medium)).foregroundColor(p.text)
-                            let reason = c.rep.deferReason.isEmpty ? tr("已暂缓", "已暫緩", "Deferred") : c.rep.deferReason
-                            Text(reason + (c.rep.deferredAt.isEmpty ? "" : " · " + shortTime(c.rep.deferredAt)))
-                                .font(.system(size: 11))
-                                .foregroundColor(p.accent)
+                            Text(w.label)
+                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                .foregroundColor(active ? .white : p.text)
+                            Text(w.hasOut ? tr("配送中", "配送中", "Out") : (w.hasAssigned ? tr("待取货", "待取貨", "To pick") : (w.hasPacking ? tr("打包中", "打包中", "Packing") : tr("已结束", "已結束", "Done"))))
+                                .font(.system(size: 10))
+                                .foregroundColor(active ? .white.opacity(0.8) : p.sub)
                         }
-                        Spacer()
-                        ActionBtn(title: tr("送达", "送達", "Deliver"), color: p.green, filled: true) {
-                            deliverTarget = c
-                        }
-                        .frame(width: 74)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(active ? p.blue : p.card))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(active ? Color.clear : p.line, lineWidth: 1))
                     }
-                    .padding(9)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.field))
+                    .buttonStyle(.plain)
+                    .disabled(nav.active)
                 }
             }
-            .card(p)
-        )
+        }
     }
 
-    // MARK: - 不可导航 / 待客服处理
+    // MARK: - 导航中锁定视图（P0-9）
 
-    private var blockedCard: some View {
+    private var lockedSection: some View {
         let p = model.p
-        let list = blockedCards
-        if list.isEmpty { return AnyView(EmptyView()) }
-        return AnyView(
-            VStack(alignment: .leading, spacing: 8) {
-                Text(tr("暂不可导航（次日单 / 历史单 / 缺坐标）", "暫不可導航（次日單 / 歷史單 / 缺座標）", "Not navigable (future / historic / no coordinates)"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(p.sub)
-                ForEach(list.prefix(8)) { c in
-                    HStack(spacing: 6) {
-                        Text(packageTitle(c)).font(.system(size: 12)).foregroundColor(p.sub)
-                        Spacer()
-                        if c.isFuture { Pill(text: tr("次日单", "次日單", "Future"), color: p.sub) }
-                        if c.isHistoric { Pill(text: tr("历史单", "歷史單", "Historic"), color: p.sub) }
-                        let lat = c.pkg?.stopLat ?? c.rep.destLat
-                        let lng = c.pkg?.stopLng ?? c.rep.destLng
-                        if lat == 0 && lng == 0 && !c.isFuture && !c.isHistoric {
-                            Pill(text: tr("缺坐标", "缺座標", "No coords"), color: p.red)
-                        }
-                    }
-                }
-            }
-            .card(p)
-        )
-    }
-
-    // MARK: - D3 路线结束询问是否回家
-
-    private var homePromptCard: some View {
-        let p = model.p
-        guard let h = model.bundle?.home, !h.address.isEmpty, !showHomePromptDismissed else { return AnyView(EmptyView()) }
-        let waveCards = cardsForWave(waveKey).filter { !$0.isHistoric && !$0.isFuture }
-        let allDone = !waveCards.isEmpty && waveCards.allSatisfy { $0.members.allSatisfy { $0.isFinished } }
-        if !allDone { return AnyView(EmptyView()) }
-        return AnyView(
-            VStack(alignment: .leading, spacing: 8) {
-                Text(tr("本趟路线已完成，是否回家？", "本趟路線已完成，是否回家？", "Route complete. Head home?"))
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill").foregroundColor(p.accent)
+                Text(tr("导航中 · 顺序已锁定", "導航中 · 順序已鎖定", "Navigating · order locked"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(p.text)
-                Text(h.address).font(.system(size: 12)).foregroundColor(p.sub)
-                HStack(spacing: 8) {
-                    ActionBtn(title: tr("Apple地图回家", "Apple地圖回家", "Apple Maps home"), color: p.green, filled: true) {
-                        openAppleMaps(lat: h.lat, lng: h.lng, address: h.address)
-                        showHomePromptDismissed = true
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(p.card))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.accent.opacity(0.5), lineWidth: 1))
+
+            if !nav.stopSummary.isEmpty {
+                Text(nav.stopSummary).font(.system(size: 12)).foregroundColor(p.sub)
+            }
+
+            ForEach(Array(nav.stops.enumerated()), id: \.element.id) { i, s in
+                HStack(alignment: .top, spacing: 10) {
+                    Text("\(i + 1)")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(i == nav.idx ? p.accent : (s.hold ? p.red.opacity(0.7) : (i < nav.idx || s.arrived ? p.sub : p.blue))))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.name.isEmpty ? s.customerName : s.name)
+                            .font(.system(size: 14, weight: i == nav.idx ? .bold : .medium))
+                            .foregroundColor(p.text)
+                        if !s.address.isEmpty {
+                            Text(s.address).font(.system(size: 12)).foregroundColor(p.sub).lineLimit(2)
+                        }
+                        HStack(spacing: 6) {
+                            if i == nav.idx { Pill(text: tr("当前站", "目前站", "Current"), color: p.accent) }
+                            if s.arrived { Pill(text: tr("已到达", "已到達", "Arrived"), color: p.green) }
+                            if s.hold { Pill(text: tr("已暂缓", "已暫緩", "Held"), color: p.red) }
+                        }
                     }
-                    ActionBtn(title: tr("Google地图回家", "Google地圖回家", "Google Maps home"), color: p.blue, filled: true) {
-                        openGoogleMaps(lat: h.lat, lng: h.lng, address: h.address)
-                        showHomePromptDismissed = true
+                    Spacer()
+                    if s.hold && s.orderNo != "home" {
+                        Button {
+                            Task { await nav.releaseHold(orderNo: s.orderNo) }
+                        } label: {
+                            Text(tr("恢复", "恢復", "Resume")).font(.system(size: 12, weight: .semibold)).foregroundColor(p.blue)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    ActionBtn(title: tr("不用了", "不用了", "No"), color: p.sub) {
-                        showHomePromptDismissed = true
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(p.card))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(i == nav.idx ? p.accent : p.line, lineWidth: i == nav.idx ? 1.5 : 1))
+            }
+
+            if let h = bundle?.home, !h.address.isEmpty {
+                let added = nav.stops.contains { $0.orderNo == "home" }
+                ActionBtn(title: added ? tr("已加入回家站点", "已加入回家站點", "Home stop added") : tr("回家", "回家", "Go home"), color: p.green, filled: true, disabled: added) {
+                    Task {
+                        let r = await nav.appendHome()
+                        if r.0 { model.flash(r.1) } else { model.fail(r.1) }
                     }
                 }
             }
-            .card(p)
-        )
-    }
 
-    // MARK: - 数据加载与规划
-
-    private func reloadForWave(keepSelection: Bool) async {
-        errorMsg = ""
-        loading = true
-        defer { loading = false }
-        let avail = Set(availableCards.map { $0.rep.orderNo })
-        let serverKeys = await model.fetchTaskOrder(waveKey: waveKey)
-        if !keepSelection {
-            var sel = Set<String>()
-            if let trip = model.bundle?.trip, trip.day == model.serverDate, trip.waveKey == waveKey || trip.waveKey.isEmpty {
-                sel = Set(trip.orderNos.filter { avail.contains($0) })
+            ActionBtn(title: tr("返回导航", "返回導航", "Back to navigation"), color: p.accent, filled: true) {
+                model.activeTab = 2
             }
-            if sel.isEmpty {
-                sel = Set((model.bundle?.runnableOrderNos ?? []).filter { avail.contains($0) })
-            }
-            if sel.isEmpty {
-                sel = Set(availableCards.filter { !$0.members.allSatisfy { $0.isFinished } }.map { $0.rep.orderNo })
-            }
-            if sel.isEmpty { sel = avail }
-            selectedNos = sel
-        } else {
-            selectedNos = selectedNos.intersection(avail)
         }
-        var ord: [String] = []
-        for k in serverKeys where avail.contains(k) && !ord.contains(k) { ord.append(k) }
-        for no in availableCardsOrdered() where !ord.contains(no) { ord.append(no) }
-        orderedNos = ord
-        manualMode = false
-        await computePlan()
     }
 
-    private func availableCardsOrdered() -> [String] {
-        var seen = Set<String>()
+    // MARK: - 常规路线视图
+
+    private var normalSection: some View {
+        let p = model.p
+        return VStack(alignment: .leading, spacing: 12) {
+            if !err.isEmpty { BannerView(text: err, color: p.red) }
+            if !info.isEmpty { BannerView(text: info, color: p.green) }
+
+            HStack(spacing: 8) {
+                ActionBtn(title: tr("全选", "全選", "Select all"), color: p.blue) {
+                    for c in waveCards { selected.insert(c.id) }
+                    scheduleTripSave()
+                }
+                ActionBtn(title: tr("清空", "清空", "Clear"), color: p.sub) {
+                    selected.removeAll()
+                    scheduleTripSave()
+                }
+                if manualMode {
+                    ActionBtn(title: tr("恢复默认排序", "恢復預設排序", "Reset order"), color: p.accent) {
+                        Task { await resetDefaultOrder() }
+                    }
+                }
+            }
+
+            let cards = waveCards
+            if cards.isEmpty {
+                Text(tr("当前波次没有可规划的任务", "目前波次沒有可規劃的任務", "No tasks in this wave"))
+                    .font(.system(size: 13))
+                    .foregroundColor(p.sub)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 30)
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in
+                        routeCard(c, index: i, total: cards.count)
+                    }
+                }
+            }
+
+            if let pl = plan {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(tr("路线预览", "路線預覽", "Route preview")).font(.system(size: 13, weight: .semibold)).foregroundColor(p.text)
+                    let km = String(format: "%.1f", pl.km)
+                    let mn = "\(Int(pl.minutes.rounded()))"
+                    Text(tr("全程 \(km) km · 约 \(mn) 分钟 · \(pl.orderNos.count) 站", "全程 \(km) km · 約 \(mn) 分鐘 · \(pl.orderNos.count) 站", "\(km) km · ~\(mn) min · \(pl.orderNos.count) stops"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(p.blue)
+                    ForEach(Array(pl.orderNos.enumerated()), id: \.offset) { idx, no in
+                        Text("\(idx + 1). \(no)").font(.system(size: 12, design: .monospaced)).foregroundColor(p.sub)
+                    }
+                    if pl.longLeg {
+                        Text(tr("有长距离站点，请注意时间安排", "有長距離站點，請注意時間安排", "A long leg exists; plan your time.")).font(.system(size: 11)).foregroundColor(p.accent)
+                    }
+                }
+                .card(p)
+            }
+
+            HStack(spacing: 8) {
+                ActionBtn(title: busyPlan ? tr("规划中…", "規劃中…", "Planning…") : tr("预览路线", "預覽路線", "Preview"), color: p.blue, disabled: busyPlan || selectedCards.isEmpty) {
+                    Task { await previewPlan() }
+                }
+                ActionBtn(title: busyNav ? tr("进入中…", "進入中…", "Starting…") : tr("开始导航（\(selectedCards.count) 站）", "開始導航（\(selectedCards.count) 站）", "Start navigation (\(selectedCards.count))"), color: p.accent, filled: true, disabled: busyNav || busyPlan || selectedCards.isEmpty) {
+                    Task { await startNav() }
+                }
+            }
+
+            Text(tr("勾选后自动保存为本趟配送；手动调序后进入手动排序模式；取货完成后才可开始导航，需客服确认的暂缓单不参与导航。",
+                    "勾選後自動儲存為本趟配送；手動調序後進入手動排序模式；取貨完成後才可開始導航，需客服確認的暫緩單不參與導航。",
+                    "Selection is saved automatically. Reordering switches to manual order mode. Pick up all packages before navigating; deferred orders awaiting confirmation are excluded."))
+                .font(.system(size: 11))
+                .foregroundColor(p.sub)
+        }
+    }
+
+    private func routeCard(_ c: STaskCard, index i: Int, total: Int) -> some View {
+        let p = model.p
+        let on = selected.contains(c.id)
+        let picked = c.members.allSatisfy { $0.isPicked }
+        let waiting = (c.pkg?.previewGroup == "deferred") && !(c.pkg?.isRedeliveryReady ?? false)
+        let name = c.rep.customerName
+        let addr = c.pkg?.stopAddress.isEmpty == false ? (c.pkg?.stopAddress ?? "") : c.rep.fullAddress
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Button {
+                    if on { selected.remove(c.id) } else { selected.insert(c.id) }
+                    scheduleTripSave()
+                } label: {
+                    Image(systemName: on ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 20))
+                        .foregroundColor(on ? p.accent : p.sub)
+                }
+                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("\(i + 1). \(name.isEmpty ? c.rep.orderNo : name)")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(p.text)
+                        if c.isFuture { Pill(text: tr("次日单", "次日單", "Next day"), color: p.blue) }
+                        if c.isPendingPickup { Pill(text: tr("待取货", "待取貨", "To pick"), color: p.accent) }
+                        if waiting { Pill(text: tr("待客服确认", "待客服確認", "Awaiting CS"), color: p.red) }
+                        if c.rep.isRedeliveryReady { Pill(text: tr("可再次派送", "可再次派送", "Redelivery"), color: p.green) }
+                    }
+                    if !addr.isEmpty {
+                        Text(addr).font(.system(size: 12)).foregroundColor(p.sub).lineLimit(2)
+                    }
+                    if let pk = c.pkg, pk.orderCount > 1 || c.members.count > 1 {
+                        Text(tr("包裹 \(pk.packageNo) · 合并 \(max(pk.orderCount, c.members.count)) 单", "包裹 \(pk.packageNo) · 合併 \(max(pk.orderCount, c.members.count)) 單", "Package \(pk.packageNo) · \(max(pk.orderCount, c.members.count)) orders"))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(p.sub)
+                    }
+                    if !picked && !c.isFuture {
+                        Text(tr("未取货，取货后才能导航", "未取貨，取貨後才能導航", "Not picked up yet; pick up before navigating"))
+                            .font(.system(size: 11))
+                            .foregroundColor(p.red)
+                    }
+                }
+                Spacer()
+                // P1-15 手动调序（上移/下移）
+                VStack(spacing: 4) {
+                    Button {
+                        move(c, delta: -1)
+                    } label: {
+                        Image(systemName: "arrow.up.circle").font(.system(size: 20)).foregroundColor(i > 0 ? p.blue : p.line)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(i == 0)
+                    Button {
+                        move(c, delta: 1)
+                    } label: {
+                        Image(systemName: "arrow.down.circle").font(.system(size: 20)).foregroundColor(i < total - 1 ? p.blue : p.line)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(i >= total - 1)
+                }
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(on ? p.accent : p.line, lineWidth: on ? 1.5 : 1))
+    }
+
+    // MARK: - 数据加载 / 选择保存 / 排序
+
+    private func loadWave(force: Bool) async {
+        let key = waveKey
+        if !force && loadedKey == key { return }
+        loadedKey = key
+        plan = nil
+        err = ""
+        info = ""
+        let cards = waveCardsRaw
+        // 1) 本趟勾选：优先 bundle.trip（同波次），否则默认全选未取货之外的所有卡
+        var sel = Set<String>()
+        if let trip = bundle?.trip, trip.waveKey == key, !trip.orderNos.isEmpty {
+            let nos = Set(trip.orderNos)
+            for c in cards where nos.contains(c.rep.orderNo) || c.members.contains(where: { nos.contains($0.orderNo) }) {
+                sel.insert(c.id)
+            }
+        }
+        if sel.isEmpty {
+            for c in cards where !c.isFuture { sel.insert(c.id) }
+        }
+        selected = sel
+        // 2) 已有 task-order → 进入手动排序
+        let keys = await model.fetchTaskOrder(waveKey: key)
+        if !keys.isEmpty {
+            manualMode = true
+            localOrder = mapOrderKeys(keys: keys, cards: cards)
+        } else {
+            manualMode = false
+            localOrder = []
+        }
+    }
+
+    private func mapOrderKeys(keys: [String], cards: [STaskCard]) -> [String] {
         var out: [String] = []
-        for c in availableCards {
-            let no = c.rep.orderNo
-            if seen.insert(no).inserted { out.append(no) }
+        for k in keys {
+            if let c = cards.first(where: { $0.id == k }) {
+                if !out.contains(c.id) { out.append(c.id) }
+            } else if let c = cards.first(where: { $0.rep.orderNo == k || $0.members.contains(where: { $0.orderNo == k }) }) {
+                if !out.contains(c.id) { out.append(c.id) }
+            }
         }
         return out
     }
 
-    private func computePlan() async {
-        planning = true
-        defer { planning = false }
-        errorMsg = ""
-        let picks = orderedNos.filter { selectedNos.contains($0) }
-        guard !picks.isEmpty else {
-            plan = nil
-            return
+    private func scheduleTripSave() {
+        tripSaveTask?.cancel()
+        let key = waveKey
+        let nos = selectedCards.map { c -> String in
+            if let pk = c.pkg, !pk.primaryOrderNo.isEmpty { return pk.primaryOrderNo }
+            return c.rep.orderNo
         }
-        var pts: [GeoCoordPoint] = []
-        for no in picks {
-            guard let c = card(no) else { continue }
-            let lat = c.pkg?.stopLat ?? c.rep.destLat
-            let lng = c.pkg?.stopLng ?? c.rep.destLng
-            if lat == 0 && lng == 0 { continue }
-            pts.append(GeoCoordPoint(orderNo: no, lat: lat, lng: lng, group: c.pkg?.previewGroup ?? "normal"))
-        }
-        if pts.isEmpty {
-            plan = nil
-            errorMsg = tr("所选包裹缺少地址坐标，无法规划路线", "所選包裹缺少地址座標，無法規劃路線", "Selected packages have no coordinates")
-            return
-        }
-        let startLat = model.hasLocationFix ? model.myLat : (model.bundle?.warehouseLat ?? 0)
-        let startLng = model.hasLocationFix ? model.myLng : (model.bundle?.warehouseLng ?? 0)
-        if model.bundle?.warehouseLat == 0 && !model.hasLocationFix {
-            model.locator.requestOnce()
-        }
-        let result = await model.requestRoutePlan(startLat: startLat, startLng: startLng, points: pts, preserveOrder: manualMode, taskPreview: false)
-        if let pl = result {
-            plan = pl
-        } else {
-            plan = nil
-            let msg = model.banner
-            errorMsg = msg ?? tr("路线规划失败，请稍后重试", "路線規劃失敗，請稍後重試", "Route planning failed. Try again later.")
-            model.banner = nil
+        tripSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Task.isCancelled { return }
+            _ = await model.saveTripSelection(waveKey: key, orderNos: nos)
         }
     }
 
-    private func move(_ idx: Int, _ delta: Int) {
-        var order = displayOrder
-        let j = idx + delta
-        if idx < 0 || idx >= order.count || j < 0 || j >= order.count { return }
-        order.swapAt(idx, j)
-        // 将新顺序写回 orderedNos（只保留当前本趟勾选）
-        let picked = Set(order)
-        var next = order
-        for no in orderedNos where !picked.contains(no) { next.append(no) }
-        orderedNos = next
+    private func move(_ c: STaskCard, delta: Int) {
+        err = ""
+        var ids = waveCards.map { $0.id }
+        guard let from = ids.firstIndex(of: c.id) else { return }
+        let to = from + delta
+        if to < 0 || to >= ids.count { return }
+        ids.swapAt(from, to)
+        localOrder = ids
         manualMode = true
+        let key = waveKey
         Task {
-            let ok = await model.saveTaskOrder(waveKey: waveKey, keys: order)
-            if !ok { errorMsg = model.banner ?? tr("保存排序失败", "儲存排序失敗", "Failed to save order"); model.banner = nil }
-            await computePlan()
+            let ok = await model.saveTaskOrder(waveKey: key, keys: ids)
+            if !ok { err = tr("保存排序失败，请稍后重试", "儲存排序失敗，請稍後重試", "Failed to save order. Try again.") }
+        }
+    }
+
+    private func resetDefaultOrder() async {
+        err = ""
+        info = ""
+        let ok = await model.saveTaskOrder(waveKey: waveKey, keys: [])
+        if ok {
+            manualMode = false
+            localOrder = []
+            model.flash(tr("已恢复默认排序", "已恢復預設排序", "Default order restored"))
+        } else {
+            err = tr("恢复默认排序失败，请稍后重试", "恢復預設排序失敗，請稍後重試", "Failed to restore default order")
+        }
+    }
+
+    // MARK: - 预览 / 开始导航
+
+    private func routePoints(_ cards: [STaskCard]) -> [GeoCoordPoint] {
+        var pts: [GeoCoordPoint] = []
+        for c in cards {
+            var lat = 0.0, lng = 0.0
+            if let pk = c.pkg, pk.stopLat != 0 || pk.stopLng != 0 {
+                lat = pk.stopLat; lng = pk.stopLng
+            } else {
+                for m in c.members where m.destLat != 0 || m.destLng != 0 {
+                    lat = m.destLat; lng = m.destLng
+                    break
+                }
+            }
+            if lat == 0 && lng == 0 { continue }
+            let no = (c.pkg?.primaryOrderNo.isEmpty == false) ? (c.pkg?.primaryOrderNo ?? c.rep.orderNo) : c.rep.orderNo
+            pts.append(GeoCoordPoint(orderNo: no, lat: lat, lng: lng, group: c.pkg?.previewGroup ?? "normal"))
+        }
+        return pts
+    }
+
+    private func precheck() -> String {
+        if selectedCards.isEmpty { return tr("请先勾选本趟要配送的站点", "請先勾選本趟要配送的站點", "Select stops for this trip first") }
+        if !unpickedSelected.isEmpty {
+            return tr("还有 \(unpickedSelected.count) 包未取货，取货后才能开始导航", "還有 \(unpickedSelected.count) 包未取貨，取貨後才能開始導航", "\(unpickedSelected.count) package(s) not picked up yet. Pick them up before navigating.")
+        }
+        if !waitingConfirmSelected.isEmpty {
+            return tr("有 \(waitingConfirmSelected.count) 单等待客服确认，暂不能导航", "有 \(waitingConfirmSelected.count) 單等待客服確認，暫不能導航", "\(waitingConfirmSelected.count) order(s) awaiting dispatcher confirmation cannot be navigated yet.")
+        }
+        return ""
+    }
+
+    private func previewPlan() async {
+        err = ""
+        info = ""
+        if !unpickedSelected.isEmpty {
+            err = tr("还有 \(unpickedSelected.count) 包未取货，取货后才能规划导航", "還有 \(unpickedSelected.count) 包未取貨，取貨後才能規劃導航", "\(unpickedSelected.count) package(s) not picked up yet.")
+            return
+        }
+        if !waitingConfirmSelected.isEmpty {
+            err = tr("有 \(waitingConfirmSelected.count) 单等待客服确认，暂不能导航", "有 \(waitingConfirmSelected.count) 單等待客服確認，暫不能導航", "\(waitingConfirmSelected.count) order(s) awaiting dispatcher confirmation cannot be navigated yet.")
+            return
+        }
+        let pts = routePoints(selectedCards)
+        if pts.isEmpty {
+            err = tr("所选站点缺少地址坐标", "所選站點缺少地址座標", "Selected stops have no coordinates")
+            return
+        }
+        await model.loadRulesIfNeeded()
+        let fix = model.freshFix(maxAge: 900)
+        if fix.lat == 0 && fix.lng == 0 {
+            err = tr("缺少起点坐标（未定位且未配置仓库坐标）", "缺少起點座標（未定位且未設定倉庫座標）", "Missing start point (no GPS fix and no warehouse coordinates)")
+            return
+        }
+        busyPlan = true
+        defer { busyPlan = false }
+        let r = await model.requestRoutePlan(startLat: fix.lat, startLng: fix.lng, points: pts, preserveOrder: manualMode, taskPreview: true)
+        if let r = r {
+            plan = r
+            info = tr("已按\(manualMode ? "手动" : "最优")顺序生成预览，共 \(r.orderNos.count) 站", "已按\(manualMode ? "手動" : "最優")順序生成預覽，共 \(r.orderNos.count) 站", "Preview ready (\(manualMode ? "manual" : "optimal") order), \(r.orderNos.count) stops")
+            if r.truncated {
+                info += tr("（部分站点超出上限未纳入）", "（部分站點超出上限未納入）", " (some stops truncated)")
+            }
+        } else {
+            err = tr("路线规划失败，请稍后重试", "路線規劃失敗，請稍後重試", "Route planning failed. Try again later.")
+        }
+    }
+
+    private func startNav() async {
+        err = ""
+        info = ""
+        let pre = precheck()
+        if !pre.isEmpty {
+            err = pre
+            return
+        }
+        busyNav = true
+        defer { busyNav = false }
+        let r = await nav.start(waveKey: waveKey, cards: selectedCards, keepOrder: manualMode)
+        if r.0 {
+            model.activeTab = 2
+        } else {
+            err = r.1
         }
     }
 }

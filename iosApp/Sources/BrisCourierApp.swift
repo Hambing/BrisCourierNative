@@ -9,7 +9,7 @@ struct BrisCourierApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
-                .preferredColorScheme(model.themeKey == "light" ? .light : .dark)
+                .preferredColorScheme(model.themeKey == "classic" ? .dark : .light)
         }
     }
 }

@@ -49,7 +49,7 @@ struct MeView: View {
             }
             Button(tr("取消", "取消", "Cancel"), role: .cancel) {}
         } message: {
-            Text(tr("退出后回到花名选择页；定位共享会停止。", "登出後回到花名選擇頁；定位共享會停止。", "You will return to the name selection page and location sharing stops."))
+            Text(tr("固定脚夫退出后回到固定账号登录页；流动脚夫回到花名选择页；定位共享会停止。", "固定腳夫登出後回到固定帳號登入頁；流動腳夫回到花名選擇頁；定位共享會停止。", "Fixed couriers return to the fixed account tab, ad-hoc couriers to name selection; location sharing stops."))
         }
         .alert(tr("重置身份？", "重設身分？", "Reset identity?"), isPresented: $showResetConfirm) {
             Button(tr("重置身份", "重設身分", "Reset"), role: .destructive) {
@@ -71,11 +71,16 @@ struct MeView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(p.text)
             infoRow(tr("代号", "代號", "Name"), model.riderName.isEmpty ? "—" : model.riderName)
-            if b?.isFixed != true {
-                infoRow(tr("账号", "帳號", "Account"), model.account.isEmpty ? tr("流动脚夫", "流動腳夫", "Ad-hoc courier") : model.account)
-            } else {
-                infoRow(tr("类型", "類型", "Type"), tr("固定脚夫", "固定腳夫", "Fixed courier"))
+            if !model.account.isEmpty {
+                infoRow(tr("账号", "帳號", "Account"), model.account)
             }
+            if b?.isFixed == true {
+                infoRow(tr("类型", "類型", "Type"), tr("固定脚夫", "固定腳夫", "Fixed courier"))
+            } else if model.account.isEmpty {
+                infoRow(tr("账号", "帳號", "Account"), tr("流动脚夫", "流動腳夫", "Ad-hoc courier"))
+            }
+            infoRow(tr("已完成订单数", "已完成訂單數", "Completed orders"), "\(b?.allFinishedOrderCount ?? 0)")
+            infoRow(tr("签收凭证数", "簽收憑證數", "Signed proofs"), "\(b?.allSignedPhotoCount ?? 0)")
             infoRow(tr("今日完成", "今日完成", "Completed today"), "\(b?.todayDeliveredCount ?? 0)")
             infoRow(tr("今日签收照片", "今日簽收照片", "Signed photos today"), "\(b?.todaySignedPhotoCount ?? 0)")
             infoRow(tr("待补照片包裹", "待補照片包裹", "Packages needing photos"), "\(b?.missingPhotoPackageCount ?? 0)")
@@ -99,18 +104,30 @@ struct MeView: View {
 
     private var locationCard: some View {
         let p = model.p
+        let enabled = model.rules.locationEnabled
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(tr("位置共享", "位置共享", "Location sharing"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(p.text)
+                if !enabled {
+                    Pill(text: tr("实时定位暂关闭", "即時定位暫關閉", "Location off"), color: p.red)
+                }
                 Spacer()
                 Toggle("", isOn: Binding(
-                    get: { model.locationSharing },
+                    get: { enabled && model.locationSharing },
                     set: { model.setLocationSharing($0) }
                 ))
                 .labelsHidden()
                 .tint(p.green)
+                .disabled(!enabled)
+            }
+            if !enabled {
+                Text(tr("服务端当前关闭了实时定位（location.enabled=false），暂时无法开启位置共享。",
+                        "伺服器目前關閉了即時定位（location.enabled=false），暫時無法開啟位置共享。",
+                        "Location sharing is disabled by server rules (location.enabled=false)."))
+                    .font(.system(size: 12))
+                    .foregroundColor(p.sub)
             }
             Text(tr("开启后立即上报一次，并在应用切到后台时继续按定位变化上报（系统会请求“始终允许”定位权限）；关闭即停止。",
                     "開啟後立即上報一次，並在應用切到背景時繼續按定位變化上報（系統會請求「永遠允許」定位權限）；關閉即停止。",

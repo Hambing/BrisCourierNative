@@ -3,6 +3,7 @@ import SwiftUI
 import Shared
 import UIKit
 import CoreLocation
+import Combine
 
 extension Error {
     var courierException: CourierException? {
@@ -75,7 +76,7 @@ final class AppModel: ObservableObject {
 
     // D6 多语言 / D7 主题
     @Published var language: String = AppLang.current
-    @Published var themeKey: String = UserDefaults.standard.string(forKey: "bris_theme") ?? "classic"
+    @Published var themeKey: String = AppThemes.normalize(UserDefaults.standard.string(forKey: "bris_theme") ?? "classic")
     var p: AppPalette { AppThemes.by(themeKey) }
 
     // MARK: - URL 受控握手
@@ -138,17 +139,19 @@ final class AppModel: ObservableObject {
     // MARK: - 通知（D2）
     @Published var notificationsAuthorized: Bool = false
 
-    // MARK: - 导航（C3）
-    @Published var navActive: Bool = false
-    @Published var navPlan: SRoutePlan? = nil
-    @Published var navIndex: Int = 0
-    @Published var navWaveKey: String = ""
-    @Published var navTaskPreview: Bool = false
-    @Published var navSummary: String = ""
+    // MARK: - 导航（2.3.0 交由 NavController）
+    let nav = NavController()
+    private var navCancellable: AnyCancellable? = nil
+
+    // MARK: - 服务端规则 / 新订单横幅（2.3.0）
+    @Published var rules: SRules = SRules.fallback
+    @Published var rulesLoaded: Bool = false
+    @Published var newOrderBanner: String? = nil
+    @Published var lastFixAt: Date = .distantPast
 
     let client: CourierClient
     let locator = LocationTracker()
-    let appVersion: String = "2.2.0"
+    let appVersion: String = "2.3.0"
 
     private var handshakeTask: Task<Void, Never>? = nil
     private var pendingTask: Task<Void, Never>? = nil
@@ -182,8 +185,13 @@ final class AppModel: ObservableObject {
         self.client = CourierClient(
             storeGet: getter,
             storePut: setter,
-            userAgent: "BRIS-CourierApp/2.2.0 (BRISNative iOS)"
+            userAgent: "BRIS-CourierApp/2.3.0 (BRISNative iOS)"
         )
+        self.nav.model = self
+        // NavController 的 @Published 变化转发为 AppModel 的 objectWillChange，驱动 Route/Nav 视图刷新
+        self.navCancellable = nav.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         locator.onPoint = { [weak self] lat, lng, acc, speed, heading in
             DispatchQueue.main.async {
@@ -214,9 +222,47 @@ final class AppModel: ObservableObject {
         return cards.first { $0.members.contains { $0.orderNo == no } || $0.rep.orderNo == no }
     }
 
-    var navCurrentCard: STaskCard? {
-        guard let plan = navPlan, navIndex >= 0, navIndex < plan.orderNos.count else { return nil }
-        return cardForOrderNo(plan.orderNos[navIndex])
+    /// 自助接单开关以服务端 rules 为准，rules 未取到时回退 bundle.config
+    var selfClaimEnabled: Bool { rules.selfClaimEnabled ?? bundle?.selfClaimEnabled ?? false }
+
+    /// 仓库坐标：rules.warehouse 优先于 bundle.config.warehouse
+    var warehouseCoords: (lat: Double, lng: Double, address: String) {
+        if rules.hasWarehouse { return (rules.warehouseLat, rules.warehouseLng, rules.warehouseAddress) }
+        return (bundle?.warehouseLat ?? 0, bundle?.warehouseLng ?? 0, bundle?.warehouseAddress ?? "")
+    }
+
+    /// 路线/导航起点：maxAge 秒内的本机定位，否则仓库坐标（与网页 15 分钟新鲜度一致）
+    func freshFix(maxAge: TimeInterval = 900) -> (lat: Double, lng: Double, acc: Double, fresh: Bool) {
+        if hasLocationFix && (myLat != 0 || myLng != 0) {
+            if lastFixAt != .distantPast && Date().timeIntervalSince(lastFixAt) <= maxAge {
+                return (myLat, myLng, myAcc, true)
+            }
+        }
+        let wh = warehouseCoords
+        return (wh.lat, wh.lng, 0, false)
+    }
+
+    /// 拉取 /api/courier/rules（含 navPolicy / location / dispatch / warehouse / traffic / arrivalNotice）
+    func loadRulesIfNeeded() async {
+        if rulesLoaded { return }
+        await loadRules(force: false)
+    }
+
+    func loadRules(force: Bool) async {
+        if phase != .main && bundle == nil { return }
+        do {
+            let text = try await client.getRaw(path: "rules", query: [:])
+            let d = parseJsonDict(text)
+            let root = jDict(d["rules"]).isEmpty ? d : jDict(d["rules"])
+            rules = SRules(raw: root)
+            rulesLoaded = true
+            if !rules.locationEnabled && locationSharing {
+                setLocationSharing(false)
+            }
+        } catch {
+            if error.cStatus == 404 { rulesLoaded = true; return }
+            _ = handleCommon(error)
+        }
     }
 
     var roleNote: String {
@@ -737,6 +783,8 @@ final class AppModel: ObservableObject {
         phase = .main
         activeTab = 0
         stopPendingTask()
+        await loadRules(force: true)
+        nav.resetResumeFlag()
         startMainLoop()
         restoreLocationSharing()
         Task { await flushProofQueue() }
@@ -745,6 +793,7 @@ final class AppModel: ObservableObject {
             self?.notificationsAuthorized = ok
         }
         await flushLocation(force: true)
+        await nav.restoreIfNeeded()
     }
 
     func enterMain() async {
@@ -797,6 +846,10 @@ final class AppModel: ObservableObject {
                 }.joined(separator: " / ")
                 let body = tr("新增 \(fresh.count) 单：\(names)", "新增 \(fresh.count) 單：\(names)", "\(fresh.count) new order(s): \(names)")
                 NotificationManager.shared.notifyNewOrders(count: fresh.count, body: body)
+                newOrderBanner = body
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                    if self?.newOrderBanner == body { self?.newOrderBanner = nil }
+                }
             }
         }
         // A12 任务全部完成询问
@@ -831,9 +884,12 @@ final class AppModel: ObservableObject {
                     sinceRefresh = 0
                     await self.refreshBundle(silent: true)
                 }
+                self.nav.tick()
+                // 注：切后台时主循环暂停（iOS 后台限制），前台恢复后由 onAppActive 立即刷新并继续 nav.tick
                 await self.flushProofQueue()
                 await self.flushQueuedUndelivered()
                 await self.flushLocation(force: false)
+                self.locationTick()
             }
         }
     }
@@ -1146,6 +1202,8 @@ final class AppModel: ObservableObject {
     private func enqueueProof(orderNo: String, packageNo: String, photos: [[String: Any]]) {
         var q = loadProofQueue()
         q.append(["orderNo": orderNo, "packageNo": packageNo, "photos": photos])
+        let cap = max(1, rules.proofQueueMax)
+        if q.count > cap { q.removeFirst(q.count - cap) }
         saveProofQueue(q)
     }
 
@@ -1196,6 +1254,9 @@ final class AppModel: ObservableObject {
         let orderNo = pk?.primaryOrderNo.isEmpty == false ? (pk?.primaryOrderNo ?? primary.orderNo) : primary.orderNo
         let packageNo = pk?.packageNo ?? primary.packageNo
         let reasonText = reason.isEmpty ? tr("其他", "其他", "Other") : reason
+        // P1-21 备注截断 300 字（与网页一致）
+        let noteText = String(note.prefix(300))
+        var photoFailNote = ""
 
         var photoProofId = ""
         if !photoDataUrl.isEmpty {
@@ -1204,46 +1265,68 @@ final class AppModel: ObservableObject {
                     orderNo: orderNo,
                     packageNo: packageNo,
                     data: photoDataUrl,
-                    note: tr("未交付现场：", "未交付現場：", "Undelivered scene: ") + reasonText + (note.isEmpty ? "" : " · " + note),
+                    note: tr("未交付现场：", "未交付現場：", "Undelivered scene: ") + reasonText + (noteText.isEmpty ? "" : " · " + noteText),
                     kind: "attempt"
                 )
                 let d = parseJsonDict(r.rawJson)
                 photoProofId = jStr(d["id"]).isEmpty ? jStr(jDict(d["proof"])["id"]) : jStr(d["id"])
             } catch {
                 if handleCommon(error) { return (false, error.cMessage) }
-                // 现场照上传失败不阻塞暂缓，按网页一致继续提交
+                // 网页一致：现场照上传失败不阻塞暂缓，但提示并继续
+                photoFailNote = tr("现场照上传失败，已继续暂缓", "現場照上傳失敗，已繼續暫緩", "Scene photo upload failed; continuing to defer")
             }
         }
 
-        locator.requestOnce()
+        // P1-21 等待本机定位（最多约 1.2s），拿到最新点再提交
+        if !hasLocationFix || Date().timeIntervalSince(lastFixAt) > 30 {
+            locator.requestOnce()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        let has = hasLocationFix
+        let lat = myLat, lng = myLng, acc = myAcc
+        let attemptId = "UD-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(6).lowercased())"
         var payload: [String: Any] = [
             "orderNo": orderNo,
             "reason": reasonText,
-            "note": note,
-            "clientAttemptId": "UD-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(6).lowercased())",
+            "note": noteText,
+            "clientAttemptId": attemptId,
         ]
         if !packageNo.isEmpty { payload["packageNo"] = packageNo }
-        if hasLocationFix {
-            payload["lat"] = myLat
-            payload["lng"] = myLng
-            if myAcc > 0 { payload["accuracy"] = myAcc }
+        if has {
+            payload["lat"] = lat
+            payload["lng"] = lng
+            if acc > 0 { payload["accuracy"] = acc }
         }
         if !photoProofId.isEmpty { payload["photoProofId"] = photoProofId }
         let bodyJson = jsonString(payload)
         do {
             _ = try await client.postJson(path: "package/undelivered", bodyJson: bodyJson)
             await refreshBundle(silent: true)
-            return (true, tr("已提交暂缓", "已提交暫緩", "Marked as undelivered"))
+            let okMsg = tr("已提交暂缓", "已提交暫緩", "Marked as undelivered")
+            return (true, photoFailNote.isEmpty ? okMsg : okMsg + "（\(photoFailNote)）")
         } catch {
             if handleCommon(error) { return (false, error.cMessage) }
             if error.cCode == "NETWORK" || error.cRetryable {
-                var q = loadUndelivQueue()
-                q.append(bodyJson)
-                saveUndelivQueue(q)
-                return (true, tr("网络暂不可用，已加入待同步队列，联网后自动提交", "網路暫不可用，已加入待同步佇列，聯網後自動提交", "Network unavailable. Added to queue and will be submitted automatically."))
+                enqueueUndelivered(bodyJson: bodyJson, attemptId: attemptId)
+                let qmsg = tr("网络暂不可用，已加入待同步队列，联网后自动提交", "網路暫不可用，已加入待同步佇列，聯網後自動提交", "Network unavailable. Added to queue and will be submitted automatically.")
+                return (true, photoFailNote.isEmpty ? qmsg : qmsg + "（\(photoFailNote)）")
             }
             return (false, error.cMessage)
         }
+    }
+
+    /// P1-22 暂缓队列：按 clientAttemptId 去重 + 按 rules.undeliveredQueueMax 截断
+    private func enqueueUndelivered(bodyJson: String, attemptId: String) {
+        var q = loadUndelivQueue()
+        if q.contains(bodyJson) { return }
+        let parsed = parseJsonDict(bodyJson)
+        let exists = q.contains { parseJsonDict($0)["clientAttemptId"] as? String == attemptId }
+        if exists { return }
+        _ = parsed
+        q.append(bodyJson)
+        let cap = max(1, rules.undeliveredQueueMax)
+        if q.count > cap { q.removeFirst(q.count - cap) }
+        saveUndelivQueue(q)
     }
 
     func flushQueuedUndelivered() async {
@@ -1288,6 +1371,14 @@ final class AppModel: ObservableObject {
     func restoreLocationSharing() {
         guard !riderName.isEmpty else { return }
         locationSharing = UserDefaults.standard.bool(forKey: locSharePrefKey)
+        if !rules.locationEnabled {
+            // 服务端关闭实时定位：强制关闭（P0-12）
+            if locationSharing {
+                locationSharing = false
+            }
+            locator.stop()
+            return
+        }
         if locBuffer.isEmpty {
             let s = UserDefaults.standard.string(forKey: locBufKey) ?? ""
             if !s.isEmpty, let d = s.data(using: .utf8),
@@ -1304,6 +1395,12 @@ final class AppModel: ObservableObject {
     }
 
     func setLocationSharing(_ on: Bool) {
+        if on && !rules.locationEnabled {
+            banner = tr("当前站点已关闭实时定位，无法开启位置共享", "目前站點已關閉即時定位，無法開啟位置共享", "Location sharing is disabled for this site")
+            locationSharing = false
+            locator.stop()
+            return
+        }
         locationSharing = on
         if !riderName.isEmpty {
             UserDefaults.standard.set(on, forKey: locSharePrefKey)
@@ -1317,19 +1414,29 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private var lastLocationSampleAt: Date = .distantPast
+
     private func handleLocationPoint(lat: Double, lng: Double, acc: Double, speed: Double, heading: Double) {
         myLat = lat
         myLng = lng
         myAcc = acc
         hasLocationFix = true
+        lastFixAt = Date()
         locationAuthDenied = false
-        guard locationSharing else { return }
+        // 导航引擎始终吃点（即使未开启位置共享，导航期间也会自动打开共享）
+        nav.onLocation(lat: lat, lng: lng, acc: acc, speed: speed, heading: heading)
+        guard locationSharing, rules.locationEnabled else { return }
+        appendLocationPoint(lat: lat, lng: lng, acc: acc, speed: speed, heading: heading, dedupeMeters: 8)
+    }
+
+    /// 追加一个轨迹点（按 rules.locationQueueMax 截断缓冲）
+    private func appendLocationPoint(lat: Double, lng: Double, acc: Double, speed: Double, heading: Double, dedupeMeters: Double) {
         let now = Date()
-        if let last = locBuffer.last {
+        if dedupeMeters > 0, let last = locBuffer.last {
             let lastLat = jDbl(last["lat"])
             let lastLng = jDbl(last["lng"])
             let dist = hypot(lat - lastLat, lng - lastLng) * 111_000.0
-            if dist < 8 { return }
+            if dist < dedupeMeters { return }
         }
         let df = ISO8601DateFormatter()
         df.formatOptions = [.withInternetDateTime]
@@ -1346,10 +1453,26 @@ final class AppModel: ObservableObject {
             if let p = primaryOf(c) { pt["orderNo"] = p.orderNo }
         }
         locBuffer.append(pt)
-        if locBuffer.count > 400 { locBuffer.removeFirst(locBuffer.count - 400) }
+        let maxQ = max(50, rules.locationQueueMax)
+        if locBuffer.count > maxQ { locBuffer.removeFirst(locBuffer.count - maxQ) }
         locationPointsQueued = locBuffer.count
         persistLocBuffer()
-        if locBuffer.count >= 4 || now.timeIntervalSince(lastLocationFlush) > 15 {
+        if locBuffer.count >= 20 || now.timeIntervalSince(lastLocationFlush) > max(5, rules.uploadIntervalMs / 1000.0) {
+            Task { await flushLocation(force: false) }
+        }
+    }
+
+    /// 规则驱动的周期采样：即使静止，也每 uploadIntervalMs 上报一个当前点（P0-12）
+    private func locationTick() {
+        guard phase == .main, locationSharing, rules.locationEnabled, appActive else { return }
+        let interval = max(3.0, rules.uploadIntervalMs / 1000.0)
+        let now = Date()
+        if now.timeIntervalSince(lastLocationSampleAt) >= interval {
+            lastLocationSampleAt = now
+            locator.requestOnce()
+            if hasLocationFix {
+                appendLocationPoint(lat: myLat, lng: myLng, acc: myAcc, speed: 0, heading: 0, dedupeMeters: 0)
+            }
             Task { await flushLocation(force: false) }
         }
     }
@@ -1479,71 +1602,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - 导航（C3）
-
-    func startNavigation(waveKey: String, orderNos: [String], keepOrder: Bool) async -> (Bool, String) {
-        locator.requestOnce()
-        let startLat = hasLocationFix ? myLat : (bundle?.warehouseLat ?? 0)
-        let startLng = hasLocationFix ? myLng : (bundle?.warehouseLng ?? 0)
-        var pts: [GeoCoordPoint] = []
-        for no in orderNos {
-            guard let card = cardForOrderNo(no) else { continue }
-            let lat: Double
-            let lng: Double
-            if let p = card.pkg, p.stopLat != 0 || p.stopLng != 0 {
-                lat = p.stopLat
-                lng = p.stopLng
-            } else if let o = primaryOf(card) {
-                lat = o.destLat
-                lng = o.destLng
-            } else {
-                lat = 0
-                lng = 0
-            }
-            if lat == 0 && lng == 0 { continue }
-            pts.append(GeoCoordPoint(orderNo: no, lat: lat, lng: lng, group: card.pkg?.previewGroup ?? "normal"))
-        }
-        if pts.isEmpty { return (false, tr("没有可导航的站点（缺少地址坐标）", "沒有可導航的站點（缺少地址座標）", "No navigable stops (missing coordinates)")) }
-        guard let plan = await requestRoutePlan(startLat: startLat, startLng: startLng, points: pts, preserveOrder: keepOrder, taskPreview: true) else {
-            return (false, tr("路线规划失败，请稍后重试", "路線規劃失敗，請稍後重試", "Route planning failed. Try again later."))
-        }
-        if plan.orderNos.isEmpty { return (false, tr("服务端未返回可导航站点", "服務端未返回可導航站點", "No navigable stops returned")) }
-        navPlan = plan
-        navIndex = 0
-        navWaveKey = waveKey
-        navTaskPreview = false
-        navActive = true
-        let kmText = String(format: "%.1f", plan.km)
-        let minText = "\(Int(plan.minutes.rounded()))"
-        navSummary = tr("全程 \(kmText) km · 约 \(minText) 分钟 · \(plan.orderNos.count) 站", "全程 \(kmText) km · 約 \(minText) 分鐘 · \(plan.orderNos.count) 站", "\(kmText) km · about \(minText) min · \(plan.orderNos.count) stops")
-        return (true, navSummary)
-    }
-
-    func replanNavigation() async {
-        guard navActive, let plan = navPlan, !plan.orderNos.isEmpty else { return }
-        let orderNos = Array(plan.orderNos[navIndex...])
-        let r = await startNavigation(waveKey: navWaveKey, orderNos: orderNos, keepOrder: false)
-        if !r.0 { banner = r.1 }
-    }
-
-    func advanceNav() {
-        guard let plan = navPlan else { return }
-        if navIndex + 1 < plan.orderNos.count {
-            navIndex += 1
-        } else {
-            navActive = false
-            navPlan = nil
-            navIndex = 0
-            banner = tr("全部站点已完成导航", "全部站點已完成導航", "All stops completed")
-        }
-    }
-
-    func endNavigation() {
-        navActive = false
-        navPlan = nil
-        navIndex = 0
-        navSummary = ""
-    }
+    // MARK: - 导航（2.3.0：完整导航引擎移至 NavEngine.swift，通过 model.nav 调用）
 
     // MARK: - 家庭地址（D3）
 
@@ -1695,8 +1754,9 @@ final class AppModel: ObservableObject {
     }
 
     func setTheme(_ key: String) {
-        UserDefaults.standard.set(key, forKey: "bris_theme")
-        themeKey = key
+        let k = AppThemes.normalize(key)
+        UserDefaults.standard.set(k, forKey: "bris_theme")
+        themeKey = k
     }
 
     // MARK: - 会话结束 / 退出（A11/A12）
@@ -1766,8 +1826,8 @@ final class AppModel: ObservableObject {
         pendingTask = nil
         locator.stop()
         locationSharing = false
-        navActive = false
-        navPlan = nil
+        Task { await nav.exit() }
+        nav.resetResumeFlag()
         bundle = nil
         busy = false
         client.logoutCookies()
@@ -1805,17 +1865,20 @@ final class AppModel: ObservableObject {
     // MARK: - 退出登录 / 重置身份
 
     func logout() async {
+        let wasFixed = bundle?.isFixed ?? false
         stopMainLoop()
         stopSlotsPolling()
         pendingTask?.cancel()
         pendingTask = nil
         locator.stop()
         locationSharing = false
-        navActive = false
-        navPlan = nil
+        Task { await nav.exit() }
+        nav.resetResumeFlag()
         _ = try? await client.logout()
         client.logoutCookies()
         bundle = nil
+        rulesLoaded = false
+        rules = SRules.fallback
         slots = []
         pendingStatus = ""
         pendingNote = ""
@@ -1829,10 +1892,17 @@ final class AppModel: ObservableObject {
         dutyBlockers = []
         banner = tr("已退出登录", "已登出", "Signed out")
         phase = .login
-        loginTab = .flow
         roleMessage = ""
         await loadVerificationConfig()
-        startSlotsPolling()
+        if wasFixed {
+            // P1-25 固定脚夫退出后回到固定账号页签并提示（与网页 ?out=1&fixed=1 一致）
+            loginTab = .fixed
+            fixedNotice = tr("已退出登录，请重新登录固定脚夫账号", "已登出，請重新登入固定腳夫帳號", "Signed out. Please sign in with your fixed courier account again.")
+            account = rememberedAccount
+        } else {
+            loginTab = .flow
+            startSlotsPolling()
+        }
     }
 
     /// 我的页「重置身份」：停掉会话并通知服务端重置（设备标识保留，与网页一致）
@@ -1843,8 +1913,8 @@ final class AppModel: ObservableObject {
         pendingTask = nil
         locator.stop()
         locationSharing = false
-        navActive = false
-        navPlan = nil
+        Task { await nav.exit() }
+        nav.resetResumeFlag()
         _ = try? await client.resetIdentity()
         client.logoutCookies()
         bundle = nil

@@ -13,6 +13,9 @@ struct DeliverSheet: View {
     @State private var cashPhotos: [String] = []
     @State private var submitting = false
     @State private var errorMsg = ""
+    @State private var ordersExpanded = false
+    @State private var showUndeliver = false
+    @State private var savingPhotos = false
 
     private var pkg: SPackage? { card.pkg }
     private var rep: SOrder { card.rep }
@@ -102,16 +105,77 @@ struct DeliverSheet: View {
                         if submitting {
                             ProgressView().tint(.white)
                         } else {
-                            Text(isProofOnly ? tr("补传凭证", "補傳憑證", "Upload proof") : tr("确认送达", "確認送達", "Confirm delivery"))
+                            Text(primaryLabel)
                         }
                     }
                     .buttonStyle(PrimaryButtonStyle(color: p.green, disabled: submitting))
                     .disabled(submitting)
+                    if !isProofOnly {
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await savePhotosOnly() }
+                            } label: {
+                                if savingPhotos {
+                                    ProgressView().tint(p.blue)
+                                } else {
+                                    Text(tr("仅保存照片", "僅儲存照片", "Save photos only"))
+                                }
+                            }
+                            .buttonStyle(SecondaryButtonStyle(bg: p.card, line: p.line, fg: p.blue))
+                            .disabled(savingPhotos || submitting || (deliveryPhotos.isEmpty && cashPhotos.isEmpty))
+                            .opacity((deliveryPhotos.isEmpty && cashPhotos.isEmpty) ? 0.5 : 1)
+
+                            Button {
+                                showUndeliver = true
+                            } label: {
+                                Text(tr("整包暂时无法交付（客人不在等）", "整包暫時無法交付（客人不在等）", "Cannot deliver now (customer absent)"))
+                            }
+                            .buttonStyle(SecondaryButtonStyle(bg: p.red.opacity(0.10), line: p.red.opacity(0.5), fg: p.red))
+                        }
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
                 .background(p.bg)
             }
+        }
+        .sheet(isPresented: $showUndeliver) {
+            UndeliverSheet(card: card).environmentObject(model)
+        }
+    }
+
+    /// P2-28 动态主按钮文案
+    private var primaryLabel: String {
+        if isProofOnly { return tr("仅保存照片", "僅儲存照片", "Save photos only") }
+        let n = card.members.count
+        let cash = cashRequired || cashTotal > 0
+        if n > 1 || cash {
+            if n > 1 && cash {
+                return tr("确认整包到货（\(n) 单）· 需收现金", "確認整包到貨（\(n) 單）· 需收現金", "Confirm whole package (\(n) orders) · Collect cash")
+            }
+            if n > 1 {
+                return tr("确认整包到货（\(n) 单）", "確認整包到貨（\(n) 單）", "Confirm whole package (\(n) orders)")
+            }
+            return tr("确认到货 · 需收现金", "確認到貨 · 需收現金", "Confirm delivery · Collect cash")
+        }
+        return tr("确认整包到货（1 单）", "確認整包到貨（1 單）", "Confirm whole package (1 order)")
+    }
+
+    private func savePhotosOnly() async {
+        if deliveryPhotos.isEmpty && cashPhotos.isEmpty {
+            errorMsg = tr("请先拍摄照片", "請先拍攝照片", "Take a photo first")
+            return
+        }
+        savingPhotos = true
+        errorMsg = ""
+        defer { savingPhotos = false }
+        let r = await model.addProofs(card: card, deliveryPhotos: deliveryPhotos, cashPhotos: cashPhotos, handover: handover, note: note)
+        if r.0 {
+            model.flash(r.1)
+            onDone?()
+            dismiss()
+        } else {
+            errorMsg = r.1
         }
     }
 
@@ -158,6 +222,28 @@ struct DeliverSheet: View {
                         .foregroundColor(p.red)
                 }
             }
+            if card.members.count > 1 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { ordersExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: ordersExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(p.blue)
+                        Text(tr("包内订单（\(card.members.count) 单）", "包內訂單（\(card.members.count) 單）", "Orders in package (\(card.members.count))"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(p.blue)
+                        Spacer()
+                        Text(ordersExpanded ? tr("收起", "收起", "Collapse") : tr("展开", "展開", "Expand"))
+                            .font(.system(size: 12))
+                            .foregroundColor(p.sub)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.blue.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+            }
+            if card.members.count <= 1 || ordersExpanded {
             ForEach(card.members, id: \.orderNo) { m in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -178,6 +264,7 @@ struct DeliverSheet: View {
                 if m.orderNo != card.members.last?.orderNo {
                     Divider().background(p.line)
                 }
+            }
             }
         }
         .card(p)
@@ -390,7 +477,7 @@ struct ProofSheet: View {
                                 if submitting {
                                     ProgressView().tint(.white)
                                 } else {
-                                    Text(tr("补传凭证", "補傳憑證", "Upload proof"))
+                                    Text(tr("仅保存照片", "僅儲存照片", "Save photos only"))
                                 }
                             }
                             .buttonStyle(PrimaryButtonStyle(color: p.accent, disabled: submitting || (deliveryPhotos.isEmpty && cashPhotos.isEmpty)))

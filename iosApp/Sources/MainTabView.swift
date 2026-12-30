@@ -45,6 +45,32 @@ struct MainTabView: View {
             }
         }
         .toastHost()
+        .overlay(alignment: .top) {
+            if let b = model.newOrderBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "bell.badge.fill")
+                    Text(b)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Button {
+                        model.newOrderBanner = nil
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(model.p.accent))
+                .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: model.newOrderBanner)
         .alert(tr("测试模式", "測試模式", "Test mode"), isPresented: $showTestInfo) {
             Button(tr("知道了", "知道了", "OK"), role: .cancel) {}
         } message: {
