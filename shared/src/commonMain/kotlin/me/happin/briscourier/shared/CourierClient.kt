@@ -1,6 +1,7 @@
 package me.happin.briscourier.shared
 
 import io.ktor.client.HttpClient
+import io.ktor.client.call.body
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header
@@ -295,17 +296,20 @@ class CourierClient internal constructor(
         val rawCode = obj.str("code").ifBlank { obj.str("error") }
         val rawMsg = obj.str("message").ifBlank { obj.str("detail") }.ifBlank { obj.str("error") }
         val retryable = obj.bool("retryable") || status >= 500
+        val rawBody = obj.toString()
         return when (rawCode) {
             "COURIER_NOT_VERIFIED", "RIDER_SESSION_EXPIRED", "COURIER_CREDENTIAL_REQUIRED",
             "FIXED_SESSION_INVALID", "FIXED_REMEMBER_EXPIRED", "SESSION_EXPIRED", "session_expired" ->
-                CourierException("SESSION", "登录已失效，请重新登录", status, false)
-            "COURIER_SUSPENDED" -> CourierException("SUSPENDED", "账号已被暂停接单，请联系管理员", status, false)
-            "DUTY_OFFLINE_BLOCKED" -> CourierException("OFFLINE_BLOCKED", "请先上线再接单", status, false)
+                CourierException("SESSION", "登录已失效，请重新登录", status, false, rawCode, rawBody)
+            "COURIER_SUSPENDED" -> CourierException("SUSPENDED", "账号已被暂停接单，请联系管理员", status, false, rawCode, rawBody)
+            "DUTY_OFFLINE_BLOCKED" -> CourierException("OFFLINE_BLOCKED", "请先上线再接单", status, false, rawCode, rawBody)
             else -> CourierException(
                 rawCode.ifBlank { "HTTP_$status" },
                 rawMsg.ifBlank { "操作失败（$status）" },
                 status,
                 retryable,
+                rawCode,
+                rawBody,
             )
         }
     }
@@ -341,6 +345,58 @@ class CourierClient internal constructor(
         throw fail(status, obj)
     }
 
+    /** 通用 GET：返回 ok:true 的原始 JSON 文本；业务错误抛 CourierException（rawBody 为服务端原始响应）。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun getJson(path: String, query: Map<String, String> = emptyMap()): String =
+        apiGet(path, query).toString()
+
+    /** 通用 POST：bodyJson 为 JSON 对象文本；返回 ok:true 的原始 JSON 文本。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun postJson(path: String, bodyJson: String = "{}"): String {
+        val body = parseJsonObject(bodyJson) ?: buildJsonObject { }
+        val (status, obj) = call(path, HttpMethod.Post, body)
+        if (status in 200..299 && obj.bool("ok")) return obj.toString()
+        throw fail(status, obj)
+    }
+
+    /** 通用 DELETE。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun deleteJson(path: String): String {
+        val (status, obj) = call(path, HttpMethod.Delete, null)
+        if (status in 200..299 && obj.bool("ok", true)) return obj.toString()
+        throw fail(status, obj)
+    }
+
+    /** 拉取二进制资源（凭证图片/录音/自拍照）并返回 Base64 字符串。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun getBase64(path: String, query: Map<String, String> = emptyMap()): String {
+        val base = resolve(API_PREFIX + path)
+        val fullUrl = if (query.isEmpty()) base else base + (if (base.contains('?')) "&" else "?") +
+            query.entries.joinToString("&") { urlEncode(it.key) + "=" + urlEncode(it.value) }
+        val cookieHeader = jar.headerFor(fullUrl)
+        val resp: HttpResponse = try {
+            http.request(fullUrl) {
+                this.method = HttpMethod.Get
+                header("Accept", "*/*")
+                header("User-Agent", userAgent)
+                if (cookieHeader.isNotEmpty()) header("Cookie", cookieHeader)
+            }
+        } catch (t: Throwable) {
+            throw CourierException("NETWORK", "网络连接失败，请检查网络后重试", 0, true)
+        }
+        jar.store(fullUrl, resp.headers.getAll("Set-Cookie") ?: emptyList())
+        val status = resp.status.value
+        if (status !in 200..299) {
+            throw CourierException("HTTP_$status", "资源加载失败（$status）", status, status >= 500)
+        }
+        val bytes: ByteArray = try {
+            resp.body<ByteArray>()
+        } catch (t: Throwable) {
+            throw CourierException("DECODE", "资源解析失败", 0, true)
+        }
+        return base64Encode(bytes)
+    }
+
     /** 固定账号/会话探测：返回 authenticated / code（不抛业务异常）。 */
     @Throws(CourierException::class, CancellationException::class)
     suspend fun fixedSession(): FixedSession {
@@ -372,19 +428,22 @@ class CourierClient internal constructor(
         )
     }
 
-    /** 固定账号登录：account + password。成功服务端下发 bris_courier_fixed / bris_courier。 */
+    /** 固定账号登录：account + password。请求体与网页端一致：{account,email,password,deviceToken,deviceLabel}。 */
     @Throws(CourierException::class, CancellationException::class)
-    suspend fun fixedLogin(account: String, password: String, remember: Boolean): FixedSession {
+    suspend fun fixedLogin(account: String, password: String, deviceToken: String, deviceLabel: String): FixedSession {
+        val clean = account.trim().lowercase()
         val body = buildJsonObject {
-            put("account", account.trim())
+            put("account", clean)
+            put("email", clean)
             put("password", password)
-            put("remember", remember)
+            put("deviceToken", deviceToken)
+            put("deviceLabel", deviceLabel)
         }
         val obj = apiPost("fixed/login", body)
         return FixedSession(
             isAuthenticated = obj.bool("authenticated", obj.bool("ok")),
             rider = obj.str("rider"),
-            account = obj.str("account"),
+            account = obj.str("account").ifBlank { obj.str("email") }.ifBlank { clean },
             rememberHours = obj.int("rememberHours", 0),
             expiresAt = obj.str("expiresAt"),
             code = "",
@@ -419,6 +478,7 @@ class CourierClient internal constructor(
                 isMine = r.bool("isSelf"),
                 remainingSeconds = r.int("remainingSeconds", 0),
                 notice = r.str("notice"),
+                occupiedBy = r.str("occupiedBy"),
             )
         } ?: emptyList()
         return RiderAvailability(
@@ -448,6 +508,8 @@ class CourierClient internal constructor(
             riderName = row.str("rider_name"),
             expiresAt = row.str("expires_at"),
             note = row.str("note"),
+            id = row.str("id"),
+            rawJson = row.toString(),
         )
     }
 
@@ -476,6 +538,8 @@ class CourierClient internal constructor(
             riderName = row.str("rider_name").ifBlank { riderName },
             expiresAt = row.str("expires_at"),
             note = row.str("note").ifBlank { obj.str("detail") },
+            id = row.str("id"),
+            rawJson = row.toString(),
         )
     }
 
@@ -587,9 +651,42 @@ class CourierClient internal constructor(
         return postOp("package/pickup", body)
     }
 
+    /** 取货命令：有包裹号用 packageNo（整包取货/一键取货），否则用 orderNo。 */
     @Throws(CourierException::class, CancellationException::class)
-    suspend fun arrive(orderNo: String): OpResult =
-        postOp("order/arrived", buildJsonObject { put("orderNo", orderNo) })
+    suspend fun pickupCommand(packageNo: String, orderNo: String): OpResult {
+        val body = buildJsonObject {
+            if (packageNo.isNotBlank()) put("packageNo", packageNo) else put("orderNo", orderNo)
+        }
+        return postOp("order/pickup", body)
+    }
+
+    /** 批量取货：orders 为订单号列表。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun pickupBatch(orderNos: List<String>): OpResult {
+        val body = buildJsonObject {
+            putJsonArray("orders") { orderNos.forEach { add(it) } }
+        }
+        return postOp("order/pickup-batch", body)
+    }
+
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun arrive(
+        orderNo: String,
+        hasLocation: Boolean,
+        lat: Double,
+        lng: Double,
+        accuracy: Double,
+    ): OpResult {
+        val body = buildJsonObject {
+            put("orderNo", orderNo)
+            if (hasLocation) {
+                put("lat", lat)
+                put("lng", lng)
+                if (accuracy > 0) put("accuracy", accuracy)
+            }
+        }
+        return postOp("order/arrived", body)
+    }
 
     /**
      * 送达：handover ∈ face|door|mailbox|other；现金单必须传 cashPhotos（否则服务端 409 CASH_PROOF_REQUIRED）。
@@ -646,6 +743,49 @@ class CourierClient internal constructor(
         return postOp("order/undelivered", body)
     }
 
+    /** 整包原子暂缓：POST package/undelivered（同包多单一起，幂等键 clientAttemptId，可选现场照 proofId 与定位）。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun undeliverPackage(
+        orderNo: String,
+        packageNo: String,
+        reason: String,
+        note: String,
+        hasLocation: Boolean,
+        lat: Double,
+        lng: Double,
+        accuracy: Double,
+        photoProofId: String,
+        clientAttemptId: String,
+    ): OpResult {
+        val body = buildJsonObject {
+            put("orderNo", orderNo)
+            if (packageNo.isNotBlank()) put("packageNo", packageNo)
+            put("reason", reason)
+            put("note", note)
+            put("clientAttemptId", clientAttemptId.ifBlank { randomUuid() })
+            if (hasLocation) {
+                put("lat", lat)
+                put("lng", lng)
+                if (accuracy > 0) put("accuracy", accuracy)
+            }
+            if (photoProofId.isNotBlank()) put("photoProofId", photoProofId)
+        }
+        return postOp("package/undelivered", body)
+    }
+
+    /** 单张凭证上传（未送达现场照用 kind=attempt；送达用 deliver-package 一次提交）。 */
+    @Throws(CourierException::class, CancellationException::class)
+    suspend fun uploadProof(orderNo: String, packageNo: String, data: String, note: String, kind: String): OpResult {
+        val body = buildJsonObject {
+            put("orderNo", orderNo)
+            if (packageNo.isNotBlank()) put("packageNo", packageNo)
+            put("data", data)
+            put("note", note)
+            put("kind", kind)
+        }
+        return postOp("proof", body)
+    }
+
     private suspend fun postOp(path: String, body: JsonObject): OpResult {
         val (status, obj) = call(path, HttpMethod.Post, body)
         if (status in 200..299 && obj.bool("ok")) {
@@ -669,6 +809,23 @@ class CourierClient internal constructor(
     private fun buildLabel(userName: String): String {
         val u = userName.trim().replace('\n', ' ').take(24)
         return if (u.isBlank()) "脚夫原生iOS" else "脚夫原生iOS-${u}"
+    }
+
+    private fun base64Encode(bytes: ByteArray): String {
+        val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val sb = StringBuilder((bytes.size + 2) / 3 * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else -1
+            val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else -1
+            sb.append(table[b0 shr 2])
+            sb.append(table[((b0 and 0x03) shl 4) or (if (b1 >= 0) b1 shr 4 else 0)])
+            sb.append(if (b1 >= 0) table[((b1 and 0x0F) shl 2) or (if (b2 >= 0) b2 shr 6 else 0)] else '=')
+            sb.append(if (b2 >= 0) table[b2 and 0x3F] else '=')
+            i += 3
+        }
+        return sb.toString()
     }
 
     private fun randomUuid(): String {

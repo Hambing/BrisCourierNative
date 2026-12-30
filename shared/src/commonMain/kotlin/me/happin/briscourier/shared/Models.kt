@@ -12,6 +12,8 @@ class CourierException(
     message: String,
     val httpStatus: Int = 0,
     val retryable: Boolean = false,
+    val serverCode: String = "",
+    val rawBody: String = "",
 ) : Exception(message)
 
 class SiteOption(val siteId: String, val label: String, val baseUrl: String)
@@ -69,6 +71,7 @@ class RiderSlot(
     val isMine: Boolean,
     val remainingSeconds: Int,
     val notice: String,
+    val occupiedBy: String = "",
 )
 
 class RiderAvailability(
@@ -83,6 +86,8 @@ class VerificationStatus(
     val riderName: String,
     val expiresAt: String,
     val note: String,
+    val id: String = "",
+    val rawJson: String = "",
 )
 
 class CourierOrder(
