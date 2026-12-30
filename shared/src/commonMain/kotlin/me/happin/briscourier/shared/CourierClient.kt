@@ -12,6 +12,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import kotlinx.coroutines.delay
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -136,7 +137,7 @@ class CourierClient internal constructor(
      * 确保当前站点放行：必要时自动完成 PoW 挑战，进入 pending 后每 pollMs 轮询一次并回调 [onState]，
      * 管理员后台放行后返回 allowed=true（通行 Cookie 已保存在本地）。
      */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun ensureUrlAccess(userName: String, onState: (UrlAccessState) -> Unit): UrlAccessResult {
         if (baseUrl.isBlank()) throw CourierException("NO_SITE", "尚未选择站点", 0, false)
         val cleanLabel = buildLabel(userName)
@@ -341,7 +342,7 @@ class CourierClient internal constructor(
     }
 
     /** 固定账号/会话探测：返回 authenticated / code（不抛业务异常）。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun fixedSession(): FixedSession {
         val (status, obj) = call("fixed/session")
         if (status >= 400 || obj.bool("ok") == false) {
@@ -372,7 +373,7 @@ class CourierClient internal constructor(
     }
 
     /** 固定账号登录：account + password。成功服务端下发 bris_courier_fixed / bris_courier。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun fixedLogin(account: String, password: String, remember: Boolean): FixedSession {
         val body = buildJsonObject {
             put("account", account.trim())
@@ -392,7 +393,7 @@ class CourierClient internal constructor(
         )
     }
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun verificationConfig(): VerificationConfig {
         val obj = apiGet("verification-config")
         return VerificationConfig(
@@ -407,7 +408,7 @@ class CourierClient internal constructor(
     }
 
     /** 当前固定账号下的花名列表（available / occupied / self）。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun riderAvailability(): RiderAvailability {
         val obj = apiGet("rider-availability")
         val riders = obj.arr("riders")?.objects()?.map { r ->
@@ -428,7 +429,7 @@ class CourierClient internal constructor(
     }
 
     /** 查询本设备当前的花名核验状态（批准后服务端自动下发 bris_courier）。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun verificationStatus(): VerificationStatus {
         val r = raw(HttpMethod.Get, API_PREFIX + "verification")
         val obj = parseJsonObject(r.body) ?: throw CourierException("HTTP_${r.status}", "服务器返回异常（${r.status}）", r.status, r.status >= 500)
@@ -451,7 +452,7 @@ class CourierClient internal constructor(
     }
 
     /** 提交花名核验（可选自拍 dataURL）。成功后状态通常为 pending，等待后台批准。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun submitVerification(
         deviceToken: String,
         riderName: String,
@@ -478,7 +479,7 @@ class CourierClient internal constructor(
         )
     }
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun bundle(): BundleData {
         val obj = apiGet("bundle")
         val byNo = LinkedHashMap<String, CourierOrder>()
@@ -550,27 +551,27 @@ class CourierClient internal constructor(
         )
     }
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun heartbeat(): OpResult {
         val (status, obj) = call("session/heartbeat", HttpMethod.Post, buildJsonObject { })
         if (status in 200..299 && obj.bool("ok", true)) return OpResult(true, "", obj.str("message"), obj.toString())
         throw fail(status, obj)
     }
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun dutyOn(): OpResult = postOp("duty/on", buildJsonObject { })
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun dutyOff(): OpResult = postOp("duty/off", buildJsonObject { })
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun logout(): OpResult = postOp("logout", buildJsonObject { })
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun resetIdentity(): OpResult = postOp("identity/reset", buildJsonObject { })
 
     /** 取货：已知 orderNo + packageNo。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun pickup(orderNo: String, packageNo: String): OpResult {
         val body = buildJsonObject {
             put("orderNo", orderNo)
@@ -580,13 +581,13 @@ class CourierClient internal constructor(
     }
 
     /** 取货：扫码内容（包裹条码/订单号均可，服务端兼容 SO 开头订单号与实际扫出格式）。 */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun pickupByCode(scanned: String): OpResult {
         val body = buildJsonObject { put("packageNo", scanned.trim()) }
         return postOp("package/pickup", body)
     }
 
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun arrive(orderNo: String): OpResult =
         postOp("order/arrived", buildJsonObject { put("orderNo", orderNo) })
 
@@ -594,7 +595,7 @@ class CourierClient internal constructor(
      * 送达：handover ∈ face|door|mailbox|other；现金单必须传 cashPhotos（否则服务端 409 CASH_PROOF_REQUIRED）。
      * 照片为 data:image/jpeg;base64,... 字符串（单张 ≤3MB）。
      */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun deliverPackage(
         orderNo: String,
         packageNo: String,
@@ -618,7 +619,7 @@ class CourierClient internal constructor(
      * 未送达/暂缓：reason ∈ customer_absent|phone_unreachable|no_access|reschedule|other；
      * 有定位时传 hasLocation=true + lat/lng/accuracy。
      */
-    @Throws(CourierException::class)
+    @Throws(CourierException::class, CancellationException::class)
     suspend fun undeliver(
         orderNo: String,
         packageNo: String,
