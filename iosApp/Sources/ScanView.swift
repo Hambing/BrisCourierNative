@@ -123,6 +123,9 @@ struct ScanView: View {
     @State private var busy = false
     @State private var lastMessage = ""
     @State private var lastOk = false
+    @State private var lastWarn = false
+    @State private var statusLine = ""
+    @State private var lastFailed = false
     @State private var lastPair = ""
     @State private var lastSelfClaimed = false
     @State private var sessionCount = 0
@@ -213,6 +216,15 @@ struct ScanView: View {
 
                 // 结果 + 控制区
                 VStack(alignment: .leading, spacing: 12) {
+                    if !statusLine.isEmpty {
+                        Text(statusLine)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(lastFailed ? p.red : (lastWarn ? p.accent : p.green))
+                    }
+                    if lastFailed && lastMessage.isEmpty {
+                        Text(tr("⚠ 未完成接单/取货，请查看上方提示", "⚠ 未完成接單/取貨，請查看上方提示", "⚠ Not completed, see message above"))
+                            .font(.system(size: 12)).foregroundColor(p.red)
+                    }
                     if !lastMessage.isEmpty {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: lastOk ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -249,6 +261,7 @@ struct ScanView: View {
                         Button {
                             let sample = isSelfClaim ? tr("扫码接单成功", "掃碼接單成功", "Claimed") : tr("取货成功", "取貨成功", "Picked up")
                             SpeechEngine.shared.speak(sample, force: true)
+                            if !voiceOn { voiceOn = true }
                         } label: {
                             Text(tr("试听", "試聽", "Test"))
                                 .font(.system(size: 13, weight: .semibold))
@@ -260,7 +273,7 @@ struct ScanView: View {
                     }
 
                     HStack(spacing: 8) {
-                        TextField(tr("手动输入包裹号/订单号（PK/SO）", "手動輸入包裹號/訂單號（PK/SO）", "Enter package/order no (PK/SO)"), text: $manualCode)
+                        TextField(isSelfClaim ? tr("手动输入包裹号/订单号（ORD/SO/PK）", "手動輸入包裹號/訂單號（ORD/SO/PK）", "Enter package/order no (ORD/SO/PK)") : tr("手动输入包裹号/订单号（PK/SO/ORD）", "手動輸入包裹號/訂單號（PK/SO/ORD）", "Enter package/order no (PK/SO/ORD)"), text: $manualCode)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
                             .font(.system(size: 14))
@@ -273,6 +286,11 @@ struct ScanView: View {
                             if !c.isEmpty {
                                 manualCode = ""
                                 handle(c)
+                            } else {
+                                lastFailed = true
+                                lastWarn = false
+                                lastMessage = tr("请输入包裹号或订单号（ORD/SO/PK）", "請輸入包裹號或訂單號（ORD/SO/PK）", "Enter a package or order number (ORD/SO/PK)")
+                                statusLine = tr("⚠ 未完成接单/取货，请查看上方提示", "⚠ 未完成接單/取貨，請查看上方提示", "⚠ Not completed, see message above")
                             }
                         } label: {
                             Text(tr("确定", "確定", "OK"))
@@ -313,10 +331,17 @@ struct ScanView: View {
 
     // MARK: - 扫码结果处理
 
+    private func speak(_ text: String) {
+        if voiceOn { SpeechEngine.shared.speak(text, force: true) }
+    }
+
     private func handle(_ raw: String) {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if code.isEmpty || busy { return }
         busy = true
+        lastFailed = false
+        lastWarn = false
+        statusLine = (isSelfClaim ? tr("正在确认接单 ", "正在確認接單 ", "Confirming claim ") : tr("正在确认取货 ", "正在確認取貨 ", "Confirming pickup ")) + code + "…"
         Task {
             let r = await model.pickupByCode(code)
             await MainActor.run {
@@ -328,45 +353,69 @@ struct ScanView: View {
 
     private func applyResult(_ r: ScanResultInfo, raw: String) {
         let d = r.data
+        let sc = isSelfClaim
         if r.ok {
             let pkgNo = jStr(d["packageNo"])
-            let orderNo = jStr(d["orderNo"])
+            let scannedOrder = jStr(d["scannedOrderNo"])
             let already = jBool(d["alreadyPicked"])
-            let selfClaimed = jBool(d["selfClaimed"])
-            let key = pkgNo.isEmpty ? raw : pkgNo
-            if !countedKeys.contains(key) {
-                countedKeys.insert(key)
-                sessionCount += 1
-            }
-            lastOk = true
-            lastSelfClaimed = selfClaimed && !already
-            if !orderNo.isEmpty && !pkgNo.isEmpty {
-                lastPair = "\(orderNo) → \(pkgNo)"
-            } else if !pkgNo.isEmpty {
-                lastPair = pkgNo
+            let selfClaimed = jBool(d["selfClaimed"]) || jBool(d["claimed"])
+            let key = pkgNo.isEmpty ? (scannedOrder.isEmpty ? raw : scannedOrder) : pkgNo
+            let display: String
+            if !scannedOrder.isEmpty && !pkgNo.isEmpty && pkgNo != scannedOrder {
+                display = "\(scannedOrder) → \(pkgNo)"
             } else {
-                lastPair = ""
+                display = pkgNo.isEmpty ? (scannedOrder.isEmpty ? raw : scannedOrder) : pkgNo
             }
+            let spokenNo: String
+            if !scannedOrder.isEmpty && !pkgNo.isEmpty && pkgNo != scannedOrder {
+                spokenNo = tr("订单 \(scannedOrder) 所属包裹 \(pkgNo)，", "訂單 \(scannedOrder) 所屬包裹 \(pkgNo)，", "Order \(scannedOrder), package \(pkgNo). ")
+            } else if !scannedOrder.isEmpty {
+                spokenNo = tr("订单 \(scannedOrder)，", "訂單 \(scannedOrder)，", "Order \(scannedOrder). ")
+            } else {
+                spokenNo = ""
+            }
+            lastPair = display
             if already {
-                lastMessage = tr("已取货，无需重复扫码", "已取貨，無需重複掃碼", "Already picked up — no need to scan again")
-                SpeechEngine.shared.speak(lastMessage, force: true)
+                countedKeys.insert(key)
+                sessionCount = countedKeys.count
+                lastOk = false
+                lastWarn = true
+                lastSelfClaimed = false
+                lastMessage = display + " " + (sc && selfClaimed
+                    ? tr("该包裹已接单取货，无需重复扫码", "該包裹已接單取貨，無需重複掃碼", "This package is already claimed and picked up")
+                    : tr("该包裹已取货，无需重复扫码", "該包裹已取貨，無需重複掃碼", "This package is already picked up"))
+                statusLine = tr("⚠ 已扫描过，无需重复操作", "⚠ 已掃描過，無需重複操作", "⚠ Already scanned")
+                speak(lastMessage)
             } else {
+                countedKeys.insert(key)
+                sessionCount = countedKeys.count
+                let nos = (d["orderNos"] as? [Any])?.count ?? 0
+                let pickedCnt = max(jInt(d["pickedCount"]), max(nos, 1))
+                lastOk = true
+                lastWarn = false
+                lastSelfClaimed = selfClaimed
                 if selfClaimed {
-                    lastMessage = tr("扫码接单成功", "掃碼接單成功", "Claimed")
+                    lastMessage = display + " " + tr("接单成功，已加入任务（\(pickedCnt) 单）", "接單成功，已加入任務（\(pickedCnt) 單）", "Claimed and added to your tasks (\(pickedCnt) order(s))")
+                    statusLine = tr("✅ 接单成功，请继续扫下一包", "✅ 接單成功，請繼續掃下一包", "✅ Claimed. Scan the next package.")
+                    speak(spokenNo + tr("接单成功，已加入任务，共 \(pickedCnt) 单，本次已扫 \(sessionCount) 包", "接單成功，已加入任務，共 \(pickedCnt) 單，本次已掃 \(sessionCount) 包", "Claimed. \(pickedCnt) order(s) added. \(sessionCount) package(s) scanned."))
                 } else {
-                    lastMessage = r.message.isEmpty ? tr("取货成功", "取貨成功", "Picked up") : r.message
+                    lastMessage = display + " " + tr("取货成功（\(pickedCnt) 单）", "取貨成功（\(pickedCnt) 單）", "pickup confirmed (\(pickedCnt) order(s))")
+                    statusLine = tr("✅ 已确认取货，请继续扫下一包", "✅ 已確認取貨，請繼續掃下一包", "✅ Pickup confirmed. Scan the next package.")
+                    speak(spokenNo + tr("取货成功，共 \(pickedCnt) 单，本次已扫 \(sessionCount) 包", "取貨成功，共 \(pickedCnt) 單，本次已掃 \(sessionCount) 包", "Pickup confirmed. \(pickedCnt) order(s). \(sessionCount) package(s) scanned."))
                 }
-                SpeechEngine.shared.speak(lastMessage, force: true)
+                ScanFeedback.success()
+                Task { await self.model.refreshBundle(silent: true) }
             }
-            // P2-29 成功：先蜂鸣振动，再语音播报
-            ScanFeedback.success()
         } else {
             lastOk = false
+            lastWarn = false
+            lastFailed = true
             lastSelfClaimed = false
             lastPair = ""
             lastMessage = scanErrorText(code: r.errorCode, detail: r.message)
+            statusLine = tr("⚠ 未完成接单/取货，请查看上方提示", "⚠ 未完成接單/取貨，請查看上方提示", "⚠ Not completed, see message above")
             ScanFeedback.failure()
-            SpeechEngine.shared.speak(lastMessage, force: true)
+            speak(lastMessage)
         }
     }
 

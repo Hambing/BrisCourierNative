@@ -1,4 +1,5 @@
 import SwiftUI
+import MapKit
 
 /// D3 家庭地址设置：地址搜索 → 选择 → 可选定位反查 → 保存
 struct HomePickerView: View {
@@ -18,6 +19,10 @@ struct HomePickerView: View {
     @State private var saving = false
     @State private var errorMsg = ""
     @State private var hint = ""
+    @State private var showMap = false
+    @State private var mapLat: Double = -33.8688
+    @State private var mapLng: Double = 151.2093
+    @State private var resolvingPin = false
 
     var body: some View {
         let p = model.p
@@ -133,6 +138,61 @@ struct HomePickerView: View {
                         }
                         .card(p)
 
+                        // P1-40 地图选点 + 拖拽图钉微调
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(tr("地图选点", "地圖選點", "Pick on map"))
+                                    .font(.system(size: 13, weight: .semibold)).foregroundColor(p.text)
+                                Spacer()
+                                Button {
+                                    if !showMap {
+                                        mapLat = lat != 0 ? lat : model.myLat
+                                        mapLng = lng != 0 ? lng : model.myLng
+                                        if mapLat == 0 && mapLng == 0 { mapLat = -33.8688; mapLng = 151.2093 }
+                                    }
+                                    showMap.toggle()
+                                } label: {
+                                    Text(showMap ? tr("收起地图", "收起地圖", "Hide map") : tr("打开地图微调图钉", "開啟地圖微調圖釘", "Open map"))
+                                        .font(.system(size: 12, weight: .semibold)).foregroundColor(p.blue)
+                                }.buttonStyle(.plain)
+                            }
+                            if showMap {
+                                ZStack {
+                                    HomeMapPicker(lat: mapLat, lng: mapLng, onCenter: { la, ln in
+                                        mapLat = la
+                                        mapLng = ln
+                                    })
+                                    .frame(height: 220)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    VStack(spacing: 0) {
+                                        Image(systemName: "mappin.circle.fill")
+                                            .font(.system(size: 34))
+                                            .foregroundColor(p.red)
+                                            .shadow(radius: 2)
+                                        Image(systemName: "circle.fill").font(.system(size: 6)).foregroundColor(.black.opacity(0.5))
+                                        Spacer().frame(height: 26)
+                                    }
+                                    .allowsHitTesting(false)
+                                }
+                                Text(tr("拖动地图让红色图钉对准家门口，再点下方按钮确认", "拖動地圖讓紅色圖釘對準家門口，再點下方按鈕確認", "Drag the map to put the red pin on your door, then confirm."))
+                                    .font(.system(size: 11)).foregroundColor(p.sub)
+                                HStack(spacing: 8) {
+                                    ActionBtn(title: resolvingPin ? tr("解析中…", "解析中…", "Resolving…") : tr("用图钉位置确认地址", "用圖釘位置確認地址", "Use pin location"), color: p.green, filled: true, disabled: resolvingPin) {
+                                        Task { await confirmPin() }
+                                    }
+                                    ActionBtn(title: tr("用图钉设置坐标即可", "用圖釘設定座標即可", "Use pin coordinates only"), color: p.blue) {
+                                        lat = mapLat
+                                        lng = mapLng
+                                        placeId = ""
+                                        hint = tr("已更新坐标：\(String(format: "%.6f", lat)), \(String(format: "%.6f", lng))", "已更新座標：\(String(format: "%.6f", lat)), \(String(format: "%.6f", lng))", "Coordinates updated")
+                                    }
+                                }
+                                Text(tr("图钉：\(String(format: "%.6f", mapLat)), \(String(format: "%.6f", mapLng))", "圖釘：\(String(format: "%.6f", mapLat)), \(String(format: "%.6f", mapLng))", "Pin: \(String(format: "%.6f", mapLat)), \(String(format: "%.6f", mapLng))"))
+                                    .font(.system(size: 11, design: .monospaced)).foregroundColor(p.sub)
+                            }
+                        }
+                        .card(p)
+
                         Button {
                             Task { await save() }
                         } label: {
@@ -228,6 +288,26 @@ struct HomePickerView: View {
         }
     }
 
+    private func confirmPin() async {
+        errorMsg = ""
+        resolvingPin = true
+        defer { resolvingPin = false }
+        if let g = await model.geoReverse(lat: mapLat, lng: mapLng) {
+            if !g.line1.isEmpty { address = g.line1 }
+            if !g.suburb.isEmpty { suburb = g.suburb }
+            if !g.stateName.isEmpty { stateName = g.stateName }
+            if !g.postcode.isEmpty { postcode = g.postcode }
+            if !g.placeId.isEmpty { placeId = g.placeId }
+            lat = mapLat
+            lng = mapLng
+            hint = tr("已用图钉位置解析地址，请核对门牌号后保存", "已用圖釘位置解析地址，請核對門牌號後儲存", "Address filled from pin; check street number and save.")
+        } else {
+            lat = mapLat
+            lng = mapLng
+            errorMsg = tr("图钉位置地址解析失败，可手动填写地址并只保存坐标", "圖釘位置地址解析失敗，可手動填寫地址並只儲存座標", "Reverse geocoding failed; fill address manually and save coordinates.")
+        }
+    }
+
     private func save() async {
         errorMsg = ""
         saving = true
@@ -238,6 +318,55 @@ struct HomePickerView: View {
             dismiss()
         } else {
             errorMsg = r.1
+        }
+    }
+}
+
+// MARK: - 家庭地址地图选点（P1-40）
+
+private struct HomeMapPicker: UIViewRepresentable {
+    let lat: Double
+    let lng: Double
+    let onCenter: (Double, Double) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCenter: onCenter) }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.delegate = context.coordinator
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+        map.pointOfInterestFilter = .excludingAll
+        map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: lat, longitude: lng), span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)), animated: false)
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        context.coordinator.onCenter = onCenter
+        // 外部坐标（如定位/已保存地址）变化时移动地图，但不干涉用户拖动
+        let cur = map.region.center
+        if abs(cur.latitude - lat) > 0.0003 || abs(cur.longitude - lng) > 0.0003 {
+            if !context.coordinator.userDragging {
+                map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: lat, longitude: lng), span: map.region.span), animated: true)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        var onCenter: (Double, Double) -> Void
+        var userDragging = false
+        init(onCenter: @escaping (Double, Double) -> Void) { self.onCenter = onCenter }
+
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            if let v = mapView.subviews.first, let gesture = v.gestureRecognizers?.first(where: { $0.state == .began || $0.state == .changed }) {
+                userDragging = gesture.state == .began || gesture.state == .changed
+            }
+        }
+
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            let c = mapView.region.center
+            userDragging = false
+            onCenter(c.latitude, c.longitude)
         }
     }
 }

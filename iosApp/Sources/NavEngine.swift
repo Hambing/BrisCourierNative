@@ -35,6 +35,21 @@ final class NavController: ObservableObject {
     @Published var nearStop: Bool = false
     @Published var serverNavSupported: Bool = true
     @Published var startedISO: String = ""
+    // 3.5.9 对齐：预览态 / 单目标导航 / 设置 / 车道 / 离站 / 航点组 / 多通知
+    @Published var previewing: Bool = false
+    @Published var standalone: Bool = false
+    @Published var muted: Bool = UserDefaults.standard.bool(forKey: "bris_nav_muted")
+    @Published var concise: Bool = UserDefaults.standard.bool(forKey: "bris_nav_concise")
+    @Published var avoidHighway: Bool = UserDefaults.standard.bool(forKey: "bris_nav_avoid_highway")
+    @Published var avoidToll: Bool = UserDefaults.standard.bool(forKey: "bris_nav_avoid_toll")
+    @Published var activeLanes: [SLaneInfo] = []
+    @Published var activeLaneRec: [Int] = []
+    @Published var activeLaneText: String = ""
+    @Published var leave: SLeaveInfo? = nil
+    @Published var waypointGroups: [SWaypointGroup] = []
+    @Published var arrivalNotices: [SArrivalNoticeInfo] = []
+    @Published var blockers: [String] = []
+    @Published var trafficDetail: [STrafficEvent] = []
 
     // 位置与节奏（内部）
     var curLat: Double = 0
@@ -60,6 +75,8 @@ final class NavController: ObservableObject {
     private var busySession = false
     private var arrivalSeen = Set<String>()
     private var resumeChecked = false
+    private var leavePromptedAt: Date = .distantPast
+    private var lastLaneKey: String = ""
 
     var currentStop: SNavStop? {
         guard idx >= 0, idx < stops.count else { return nil }
@@ -74,12 +91,22 @@ final class NavController: ObservableObject {
     var totalKm: Double { remainingDist / 1000.0 }
     var rules: SRules { model?.rules ?? SRules.fallback }
 
-    // MARK: - 开始导航（含未取货/待客服确认拦截 + preflight）
+    // MARK: - 开始导航（预览 → 开始）+ 单目标导航
 
+    /// 旧入口保留：prepare + begin 一体
     func start(waveKey: String, cards: [STaskCard], keepOrder: Bool) async -> (Bool, String) {
+        let r = await prepare(waveKey: waveKey, cards: cards, keepOrder: keepOrder)
+        if !r.0 { return r }
+        return await begin()
+    }
+
+    /// 路线预览：只做前置校验/排序/取路线，不创建服务端会话、不上报位置共享
+    func prepare(waveKey: String, cards: [STaskCard], keepOrder: Bool) async -> (Bool, String) {
         guard let model = model else { return (false, "内部错误") }
         if active { return (false, tr("已在导航中，请先退出导航", "已在導航中，請先退出導航", "Already navigating. Exit navigation first.")) }
+        if previewing { cancelPreview(silent: true) }
         navError = ""
+        blockers = []
 
         // P0-8 未取货拦截
         let unpicked = cards.filter { c in !c.members.allSatisfy { $0.isPicked } }
@@ -103,17 +130,21 @@ final class NavController: ObservableObject {
         }
         if orderNos.isEmpty { return (false, tr("没有可导航的站点", "沒有可導航的站點", "No navigable stops")) }
 
-        // nav/preflight：服务端前置校验（订单状态/地址/待确认等）
+        // nav/preflight：服务端前置校验（订单状态/地址/待确认等），拦截逐站列出（P1-35）
         do {
             let resp = parseJsonDict(try await model.client.postRaw(path: "nav/preflight", bodyJson: jsonString(["orderNos": orderNos])))
             if jBool(resp["ok"]) == false {
-                let blockers = jArr(resp["blockers"]).map { jDict($0) }
-                if let b = blockers.first {
-                    let no = jStr(b["orderNo"]).isEmpty ? jStr(b["packageNo"]) : jStr(b["orderNo"])
-                    let reason = jStr(b["reason"]).isEmpty ? (jStr(b["message"]).isEmpty ? jStr(b["code"]) : jStr(b["message"])) : jStr(b["reason"])
-                    let who = jStr(b["customerName"])
-                    let extra = blockers.count > 1 ? tr("（另有 \(blockers.count - 1) 单不可导航）", "（另有 \(blockers.count - 1) 單不可導航）", " (+\(blockers.count - 1) more)") : ""
-                    return (false, tr("暂不能导航：订单 \(no)\(who.isEmpty ? "" : " · \(who)") \(reason)", "暫不能導航：訂單 \(no)\(who.isEmpty ? "" : " · \(who)") \(reason)", "Cannot navigate: order \(no) \(reason)") + extra)
+                let list = jArr(resp["blockers"]).map { jDict($0) }
+                if !list.isEmpty {
+                    var lines: [String] = []
+                    for b in list {
+                        let no = jStr(b["orderNo"]).isEmpty ? jStr(b["packageNo"]) : jStr(b["orderNo"])
+                        let reason = jStr(b["reason"]).isEmpty ? (jStr(b["message"]).isEmpty ? jStr(b["code"]) : jStr(b["message"])) : jStr(b["reason"])
+                        let who = jStr(b["customerName"])
+                        lines.append(tr("订单 \(no)\(who.isEmpty ? "" : " · \(who)")：\(reason)", "訂單 \(no)\(who.isEmpty ? "" : " · \(who)")：\(reason)", "Order \(no)\(who.isEmpty ? "" : " · \(who)"): \(reason)"))
+                    }
+                    blockers = lines
+                    return (false, tr("暂不能导航：", "暫不能導航：", "Cannot navigate:") + "\n" + lines.joined(separator: "\n"))
                 }
                 let msg = jStr(resp["message"])
                 if !msg.isEmpty { return (false, msg) }
@@ -174,7 +205,70 @@ final class NavController: ObservableObject {
         }
         if built.isEmpty { return (false, tr("服务端未返回可导航站点", "服務端未返回可導航站點", "No navigable stops returned")) }
 
-        // 进入导航（先置状态，再取路线）
+        standalone = false
+        setupPreview(stops: built, waveKey: waveKey, navMode: navMode, startLat: startLat, startLng: startLng, model: model)
+        if let r = await fetchRoute(fromLat: curLat, fromLng: curLng, stops: Array(stops[idx...])) {
+            route = r
+            routeRev += 1
+        } else {
+            route = fallbackStraightRoute(fromLat: curLat, fromLng: curLng, stops: Array(stops[idx...]))
+            routeRev += 1
+        }
+        updateGuide()
+        let kmText = String(format: "%.1f", max(remainingDist, route?.distance ?? 0) / 1000.0)
+        let minText = "\(Int((route?.duration ?? 0) / 60.0))"
+        navSpeak(tr("路线预览，共 \(stops.count) 站，全程 \(kmText) 公里，约 \(minText) 分钟，请点开始导航", "路線預覽，共 \(stops.count) 站，全程 \(kmText) 公里，約 \(minText) 分鐘，請點開始導航", "Route preview: \(stops.count) stops, \(kmText) km, about \(minText) minutes. Tap Start."), force: true)
+        return (true, tr("路线预览已就绪", "路線預覽已就緒", "Route preview ready"))
+    }
+
+    /// 单包直接导航（网页 navOne）：本地单目标模式，不建服务端会话
+    func startSingle(card: STaskCard) async -> (Bool, String) {
+        guard let model = model else { return (false, "内部错误") }
+        if active { return (false, tr("已在导航中，请先退出导航", "已在導航中，請先退出導航", "Already navigating. Exit navigation first.")) }
+        if previewing { cancelPreview(silent: true) }
+        navError = ""
+        blockers = []
+        if (card.pkg?.previewGroup == "deferred") && !(card.pkg?.isRedeliveryReady ?? false) {
+            return (false, tr("该包裹到访不遇，等待客服确认可再次派送", "該包裹到訪不遇，等待客服確認可再次派送", "This package was deferred — awaiting customer service confirmation"))
+        }
+        await model.loadRulesIfNeeded()
+        guard let (lat, lng) = coordsOf(card) else {
+            return (false, tr("该站点缺少地址坐标", "該站點缺少地址座標", "This stop has no coordinates"))
+        }
+        let fix = model.freshFix(maxAge: 900)
+        let startLat = fix.lat, startLng = fix.lng
+        if startLat == 0 && startLng == 0 {
+            return (false, tr("缺少起点坐标（未定位且未配置仓库坐标）", "缺少起點座標（未定位且未設定倉庫座標）", "Missing start point (no GPS fix and no warehouse coordinates)"))
+        }
+        let no = primaryNoOf(card)
+        let pk = card.pkg
+        let stop = SNavStop(
+            id: no,
+            orderNo: no,
+            packageNo: pk?.packageNo ?? card.rep.packageNo,
+            name: pk?.stopName.isEmpty == false ? (pk?.stopName ?? "") : card.rep.customerName,
+            address: pk?.stopAddress.isEmpty == false ? (pk?.stopAddress ?? "") : card.rep.fullAddress,
+            lat: lat,
+            lng: lng,
+            orderNos: card.members.map { $0.orderNo },
+            customerName: card.rep.customerName,
+            hold: false,
+            arrived: false
+        )
+        standalone = true
+        setupPreview(stops: [stop], waveKey: "", navMode: "single", startLat: startLat, startLng: startLng, model: model)
+        if let r = await fetchRoute(fromLat: curLat, fromLng: curLng, stops: [stop]) {
+            route = r
+            routeRev += 1
+        } else {
+            route = fallbackStraightRoute(fromLat: curLat, fromLng: curLng, stops: [stop])
+            routeRev += 1
+        }
+        updateGuide()
+        return (true, tr("已打开单站导航预览", "已開啟單站導航預覽", "Single-stop navigation preview ready"))
+    }
+
+    private func setupPreview(stops built: [SNavStop], waveKey: String, navMode: String, startLat: Double, startLng: Double, model: AppModel) {
         stops = built
         idx = 0
         self.waveKey = waveKey
@@ -191,7 +285,15 @@ final class NavController: ObservableObject {
         customer = nil
         trafficEvents = []
         trafficOnRoute = 0
+        trafficDetail = []
         arrivalInfo = nil
+        arrivalNotices = []
+        leave = nil
+        waypointGroups = []
+        activeLanes = []
+        activeLaneRec = []
+        activeLaneText = ""
+        lastLaneKey = ""
         nearStop = false
         lastNearSpeakIdx = -1
         arrivalSeen = []
@@ -201,46 +303,153 @@ final class NavController: ObservableObject {
         curLng = model.hasLocationFix ? model.myLng : startLng
         curAcc = model.myAcc
         lastFixAt = model.hasLocationFix ? Date() : .distantPast
-        startedISO = ISO8601DateFormatter().string(from: Date())
+        previewing = true
+        follow = true
+    }
+
+    /// 从预览进入正式导航（创建服务端会话 / 开启位置共享 / 开始上报）
+    func begin() async -> (Bool, String) {
+        guard let model = model else { return (false, "内部错误") }
+        guard previewing || active else { return (false, tr("没有可开始的路线", "沒有可開始的路線", "No route to start")) }
+        if !previewing && active { return (true, tr("导航已开始", "導航已開始", "Navigation started")) }
+        previewing = false
         active = true
+        startedISO = ISO8601DateFormatter().string(from: Date())
         lastProgressAt = .distantPast
         lastCustomerAt = .distantPast
         lastArrivalAt = .distantPast
         lastTrafficAt = .distantPast
         lastSessionSave = .distantPast
         follow = true
-
         if rules.locationEnabled && !model.locationSharing {
             model.setLocationSharing(true)
         }
-
-        // 路线几何
-        if let r = await fetchRoute(fromLat: curLat, fromLng: curLng, stops: Array(stops[idx...])) {
-            route = r
-            routeRev += 1
-        } else {
-            route = fallbackStraightRoute(fromLat: curLat, fromLng: curLng, stops: Array(stops[idx...]))
-            routeRev += 1
-        }
-        updateGuide()
         let kmText = String(format: "%.1f", max(remainingDist, route?.distance ?? 0) / 1000.0)
         let minText = "\(Int((route?.duration ?? 0) / 60.0))"
-        SpeechEngine.shared.speak(tr("开始导航，共 \(stops.count) 站，全程 \(kmText) 公里，约 \(minText) 分钟", "開始導航，共 \(stops.count) 站，全程 \(kmText) 公里，約 \(minText) 分鐘", "Navigation started. \(stops.count) stops, \(kmText) km, about \(minText) minutes."), force: true)
-        await syncStops()
-        await saveSession(force: true)
+        navSpeak(tr("开始导航，共 \(stops.count) 站，全程 \(kmText) 公里，约 \(minText) 分钟", "開始導航，共 \(stops.count) 站，全程 \(kmText) 公里，約 \(minText) 分鐘", "Navigation started. \(stops.count) stops, \(kmText) km, about \(minText) minutes."), force: true)
+        if !standalone {
+            await syncStops()
+            await saveSession(force: true)
+            groupStops()
+        }
         return (true, tr("导航已开始", "導航已開始", "Navigation started"))
+    }
+
+    func cancelPreview(silent: Bool = false) {
+        previewing = false
+        stops = []
+        idx = 0
+        route = nil
+        guideText = ""
+        guideDist = 0
+        remainingDist = 0
+        remainingMin = 0
+        offRoute = false
+        offRouteSince = nil
+        rerouting = false
+        customer = nil
+        trafficEvents = []
+        trafficOnRoute = 0
+        trafficDetail = []
+        arrivalInfo = nil
+        arrivalNotices = []
+        leave = nil
+        waypointGroups = []
+        activeLanes = []
+        activeLaneRec = []
+        activeLaneText = ""
+        nearStop = false
+        fullscreen = false
+        follow = false
+        if !silent { SpeechEngine.shared.stop() }
+    }
+
+    /// 语音播报统一入口（支持静音/精简）
+    func navSpeak(_ text: String, force: Bool = false, minGap: TimeInterval = 1.2) {
+        if muted { return }
+        if concise && !force {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.contains("测速") || t.contains("限速") { return }
+        }
+        SpeechEngine.shared.speak(text, force: force, minGap: minGap)
+    }
+
+    func toggleMuted() {
+        muted.toggle()
+        UserDefaults.standard.set(muted, forKey: "bris_nav_muted")
+        if muted { SpeechEngine.shared.stop() }
+    }
+
+    func toggleConcise() {
+        concise.toggle()
+        UserDefaults.standard.set(concise, forKey: "bris_nav_concise")
+    }
+
+    func setAvoid(highway: Bool, toll: Bool) {
+        avoidHighway = highway
+        avoidToll = toll
+        UserDefaults.standard.set(highway, forKey: "bris_nav_avoid_highway")
+        UserDefaults.standard.set(toll, forKey: "bris_nav_avoid_toll")
+    }
+
+    /// 航点分组（同途经点多站）：服务端 nav/group-stops 唯一裁决
+    func groupStops() {
+        guard let model = model, !stops.isEmpty, !standalone else { return }
+        let minimal: [[String: Any]] = stops.map { s in
+            [
+                "isHome": s.orderNo == "home",
+                "lat": s.lat,
+                "lng": s.lng,
+                "address": s.address,
+                "packageNo": s.packageNo,
+                "orderNo": s.orderNo,
+                "orderNos": s.orderNos
+            ]
+        }
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let text = try await model.client.postRaw(path: "nav/group-stops", bodyJson: jsonString(["stops": minimal]))
+                let d = parseJsonDict(text)
+                guard jBool(d["ok"]) else { return }
+                var gs: [SWaypointGroup] = []
+                for item in jArr(d["groups"]) {
+                    let g = jDict(item)
+                    let st = jInt(g["start"]), en = jInt(g["end"])
+                    if en < st { continue }
+                    gs.append(SWaypointGroup(id: st, start: st, end: en, count: max(1, jInt(g["count"])), lat: jDbl(g["lat"]), lng: jDbl(g["lng"])))
+                }
+                if !gs.isEmpty { self.waypointGroups = gs }
+            } catch { /* 失败按单站占位 */ }
+        }
+    }
+
+    /// 当前站所属航点组（无服务端分组时按单站）
+    func waypointGroup(for i: Int) -> SWaypointGroup? {
+        if let g = waypointGroups.first(where: { i >= $0.start && i <= $0.end }) { return g }
+        guard i >= 0, i < stops.count else { return nil }
+        let s = stops[i]
+        return SWaypointGroup(id: i, start: i, end: i, count: 1, lat: s.lat, lng: s.lng)
     }
 
     // MARK: - 结束 / 退出
 
     func exit(speak: Bool = false) async {
         guard let model = model else { return }
-        if active {
-            if serverNavSupported {
-                _ = try? await model.client.postRaw(path: "nav/session", bodyJson: jsonString(["active": false]))
-                _ = try? await model.client.postRaw(path: "nav/sync", bodyJson: jsonString(["active": false]))
-            }
+        let wasActive = active
+        if wasActive && !standalone && serverNavSupported {
+            _ = try? await model.client.postRaw(path: "nav/session", bodyJson: jsonString(["active": false]))
+            _ = try? await model.client.postRaw(path: "nav/sync", bodyJson: jsonString(["active": false]))
         }
+        previewing = false
+        standalone = false
+        leave = nil
+        waypointGroups = []
+        arrivalNotices = []
+        trafficDetail = []
+        activeLanes = []
+        activeLaneRec = []
+        activeLaneText = ""
         active = false
         stops = []
         idx = 0
@@ -261,13 +470,13 @@ final class NavController: ObservableObject {
         follow = false
         SpeechEngine.shared.stop()
         if speak {
-            SpeechEngine.shared.speak(tr("已退出导航", "已退出導航", "Navigation ended"))
+            navSpeak(tr("已退出导航", "已退出導航", "Navigation ended"))
         }
     }
 
     func finish() async {
         if let last = stops.last { _ = last }
-        SpeechEngine.shared.speak(tr("全部站点已完成导航", "全部站點已完成導航", "All stops completed"), force: true)
+        navSpeak(tr("全部站点已完成导航", "全部站點已完成導航", "All stops completed"), force: true)
         await exit(speak: true)
     }
 
@@ -294,7 +503,7 @@ final class NavController: ObservableObject {
         if near && !was && lastNearSpeakIdx != idx {
             lastNearSpeakIdx = idx
             let nm = st.name.isEmpty ? st.customerName : st.name
-            SpeechEngine.shared.speak(tr("已到达 \(nm) 附近，请点击到达", "已到達 \(nm) 附近，請點擊到達", "Near \(nm). Tap Arrived."), force: true)
+            navSpeak(tr("已到达 \(nm) 附近，请点击到达", "已到達 \(nm) 附近，請點擊到達", "Near \(nm). Tap Arrived."), force: true)
         }
     }
 
@@ -324,14 +533,15 @@ final class NavController: ObservableObject {
             let end = cum + s.distance
             guideDist = max(0, end - proj.along)
             guideText = s.instruction
+            updateLanes(step: s, along: proj.along, route: rt)
             if activeIdx != stepIdx {
                 stepIdx = activeIdx
                 if s.type != "depart" {
                     let dtxt = guideDist >= 1000 ? String(format: "%.1f 公里后", guideDist / 1000) : "\(Int(guideDist.rounded())) 米后"
                     let dtxtT = tr(dtxt, dtxt.replacingOccurrences(of: "公里后", with: "公里後").replacingOccurrences(of: "米后", with: "米後"), guideDist >= 1000 ? String(format: "in %.1f km, ", guideDist / 1000) : "in \(Int(guideDist.rounded())) m, ")
-                    SpeechEngine.shared.speak(dtxtT + s.instruction, minGap: 2.0)
+                    navSpeak(dtxtT + s.instruction, minGap: 2.0)
                 } else {
-                    SpeechEngine.shared.speak(s.instruction, minGap: 2.0)
+                    navSpeak(s.instruction, minGap: 2.0)
                 }
             }
         }
@@ -344,8 +554,80 @@ final class NavController: ObservableObject {
             offRouteSince = nil
         }
         if offRoute && !wasOff {
-            SpeechEngine.shared.speak(tr("已偏离路线", "已偏離路線", "Off route"))
+            navSpeak(tr("已偏离路线", "已偏離路線", "Off route"))
         }
+    }
+
+    /// 车道级引导：从当前步骤的 intersections.lanes 里选前方最近的一组；无则清空
+    private func updateLanes(step: SNavStep, along: Double, route rt: SNavRoute) {
+        guard !step.laneSets.isEmpty else {
+            if !activeLanes.isEmpty { activeLanes = []; activeLaneRec = []; activeLaneText = ""; lastLaneKey = "" }
+            return
+        }
+        var best: SLaneSet? = nil
+        var bestGap = Double.greatestFiniteMagnitude
+        for ls in step.laneSets {
+            guard let lp = NavGeo.project(lat: ls.lat, lng: ls.lng, route: rt) else { continue }
+            let gap = lp.along - along
+            if gap >= -25 && gap <= 320 && gap < bestGap {
+                bestGap = gap
+                best = ls
+            }
+        }
+        guard let b = best else {
+            if !activeLanes.isEmpty { activeLanes = []; activeLaneRec = []; activeLaneText = "" }
+            return
+        }
+        let rec = laneRecommendations(lanes: b.lanes, modifier: step.modifier, type: step.type)
+        if rec != activeLaneRec || b.lanes.count != activeLanes.count {
+            activeLanes = b.lanes
+            activeLaneRec = rec
+            activeLaneText = laneShortText(b.lanes)
+            let key = b.lanes.map { $0.indications.joined(separator: "+") }.joined(separator: "|") + "#\(rec)"
+            if lastLaneKey != key {
+                lastLaneKey = key
+                if !rec.isEmpty && !concise {
+                    navSpeak(tr("请按推荐车道行驶", "請按推薦車道行駛", "Use the recommended lane"), minGap: 3.0)
+                }
+            }
+        }
+    }
+
+    private func laneRecommendations(lanes: [SLaneInfo], modifier: String, type: String) -> [Int] {
+        let validIdx = lanes.indices.filter { lanes[$0].valid != false }
+        let pool = validIdx.isEmpty ? Array(lanes.indices) : validIdx
+        let m = modifier.lowercased()
+        var wanted: [String] = []
+        if type == "arrive" || m == "straight" || m == "straight" { wanted = ["straight"] }
+        if m.contains("uturn") { wanted = ["uturn", "left"] }
+        else if m.contains("slight left") { wanted = ["slight_left", "slight left", "left", "straight"] }
+        else if m.contains("sharp left") || m == "left" { wanted = ["left", "slight_left", "sharp_left"] }
+        else if m.contains("slight right") { wanted = ["slight_right", "slight right", "right", "straight"] }
+        else if m.contains("sharp right") || m == "right" { wanted = ["right", "slight_right", "sharp_right"] }
+        else if m == "straight" || m == "depart" || m == "continue" { wanted = ["straight"] }
+        var matched: [Int] = []
+        for w in wanted {
+            for i in pool where lanes[i].indications.contains(w) && !matched.contains(i) {
+                matched.append(i)
+            }
+            if !matched.isEmpty { break }
+        }
+        if matched.isEmpty { matched = pool }
+        return matched.sorted()
+    }
+
+    private func laneShortText(_ lanes: [SLaneInfo]) -> String {
+        lanes.map { l in
+            l.indications.map { ind -> String in
+                switch ind {
+                case "left", "slight_left", "sharp_left": return "↰"
+                case "right", "slight_right", "sharp_right": return "↱"
+                case "uturn": return "↶"
+                case "straight": return "↑"
+                default: return "•"
+                }
+            }.joined()
+        }.joined(separator: " ｜ ")
     }
 
     private func updateStopDistance() {
@@ -368,24 +650,29 @@ final class NavController: ObservableObject {
     func tick() {
         guard active else { return }
         let now = Date()
+        if let lv = leave, lv.phase == "prompt", now >= lv.deadline, !standalone, !busyProgress {
+            // 服务端离站倒计时到点：拉一次 progress 让服务端裁决（自动暂缓/继续提示）
+            leave?.deadline = now.addingTimeInterval(3.0)
+            sendProgress()
+        }
         if curLat != 0 || curLng != 0 {
             if now.timeIntervalSince(lastProgressAt) >= 3.0 { sendProgress() }
-            if now.timeIntervalSince(lastCustomerAt) >= max(3.0, rules.customerPollMs / 1000.0) { pollCustomer() }
-            if now.timeIntervalSince(lastArrivalAt) >= 5.0 && rules.arrivalNoticeEnabled { arrivalTick() }
+            if !standalone, now.timeIntervalSince(lastCustomerAt) >= max(3.0, rules.customerPollMs / 1000.0) { pollCustomer() }
+            if !standalone, now.timeIntervalSince(lastArrivalAt) >= 5.0 && rules.arrivalNoticeEnabled { arrivalTick() }
         }
         if now.timeIntervalSince(lastTrafficAt) >= 60.0 && rules.trafficEnabled { refreshTraffic() }
-        if now.timeIntervalSince(lastSessionSave) >= 20.0 { Task { await saveSession(force: false) } }
+        if !standalone, now.timeIntervalSince(lastSessionSave) >= 20.0 { Task { await saveSession(force: false) } }
         if curSpeed > 0 && now.timeIntervalSince(lastSpeedSpeakAt) >= max(15.0, rules.speedVoiceIntervalMs / 1000.0) && curSpeed * 3.6 >= 30 {
             lastSpeedSpeakAt = now
             let kmh = Int((curSpeed * 3.6).rounded())
-            SpeechEngine.shared.speak(tr("当前时速 \(kmh) 公里", "目前時速 \(kmh) 公里", "Current speed \(kmh) km/h"))
+            navSpeak(tr("当前时速 \(kmh) 公里", "目前時速 \(kmh) 公里", "Current speed \(kmh) km/h"))
         }
     }
 
     // MARK: - nav/progress
 
     private func sendProgress() {
-        guard let model = model, active, !busyProgress else { return }
+        guard let model = model, active, !standalone, !busyProgress else { return }
         busyProgress = true
         lastProgressAt = Date()
         let lat = curLat, lng = curLng, acc = curAcc, speed = curSpeed, heading = curHeading
@@ -425,7 +712,7 @@ final class NavController: ObservableObject {
                 stepIdx = -1
                 nearStop = false
                 let nm = currentStop?.name ?? ""
-                SpeechEngine.shared.speak(tr("当前站点：\(nm)", "目前站點：\(nm)", "Current stop: \(nm)"), force: true)
+                navSpeak(tr("当前站点：\(nm)", "目前站點：\(nm)", "Current stop: \(nm)"), force: true)
             }
         }
         if jBool(resp["hold"]), idx < stops.count, !stops[idx].hold {
@@ -439,6 +726,32 @@ final class NavController: ObservableObject {
         }
         if jBool(resp["near"]) && !nearStop {
             nearStop = true
+        }
+        // 服务端离站状态（3.5.1 leave）：prompt 显示提示条，reason 交由界面自动打开未送达原因
+        let lv = jDict(resp["leave"])
+        if !lv.isEmpty && jBool(lv["active"]) {
+            let phase = jStr(lv["phase"]).isEmpty ? "grace" : jStr(lv["phase"])
+            let rem = jDbl(lv["remainingMs"])
+            let oNo = jStr(lv["orderNo"]).isEmpty ? (currentStop?.orderNo ?? "") : jStr(lv["orderNo"])
+            let sIdx = lv["idx"] != nil ? jInt(lv["idx"]) : idx
+            let nv = SLeaveInfo(active: true, phase: phase, idx: sIdx, orderNo: oNo, remainingMs: rem, deadline: Date().addingTimeInterval(max(0, rem) / 1000.0))
+            let firstPrompt = phase == "prompt" && (leave == nil || leave?.phase != "prompt" || leave?.orderNo != oNo || leave?.idx != sIdx)
+            leave = nv
+            if firstPrompt {
+                navSpeak(tr("您还在当前站点吗？请选择返回站点或跳过", "您還在目前站點嗎？請選擇返回站點或略過", "Still at this stop? Return to the stop or skip it."), force: true)
+            }
+        } else if leave != nil {
+            leave = nil
+        }
+        if let wps = resp["waypointGroups"] as? [Any], !wps.isEmpty {
+            var gs: [SWaypointGroup] = []
+            for item in wps {
+                let g = jDict(item)
+                let st = jInt(g["start"]), en = jInt(g["end"])
+                if en < st { continue }
+                gs.append(SWaypointGroup(id: st, start: st, end: en, count: max(1, jInt(g["count"])), lat: jDbl(g["lat"]), lng: jDbl(g["lng"])))
+            }
+            if !gs.isEmpty { waypointGroups = gs }
         }
         // 服务端偏航确认
         let off = jDict(resp["offRoute"])
@@ -478,8 +791,8 @@ final class NavController: ObservableObject {
         offRouteSince = nil
         lastRerouteAt = Date()
         updateGuide()
-        SpeechEngine.shared.speak(tr("路线已重新规划", "路線已重新規劃", "Route recalculated"), force: true)
-        await saveSession(force: true)
+        navSpeak(tr("路线已重新规划", "路線已重新規劃", "Route recalculated"), force: true)
+        if !standalone { await saveSession(force: true) }
     }
 
     func toggleWalkMode() {
@@ -489,8 +802,8 @@ final class NavController: ObservableObject {
             return
         }
         walkMode.toggle()
-        SpeechEngine.shared.speak(walkMode ? tr("已切换步行模式", "已切換步行模式", "Walk mode on") : tr("已切换驾车模式", "已切換駕車模式", "Drive mode on"))
-        Task { await saveSession(force: true) }
+        navSpeak(walkMode ? tr("已切换步行模式", "已切換步行模式", "Walk mode on") : tr("已切换驾车模式", "已切換駕車模式", "Drive mode on"))
+        if !standalone { Task { await saveSession(force: true) } }
     }
 
     // MARK: - 站点动作（到达 / 下一站 / 暂缓 / 恢复 / 回家）
@@ -500,8 +813,8 @@ final class NavController: ObservableObject {
         let r = await model.arrive(orderNo: st.orderNo)
         if r.0 {
             stops[idx].arrived = true
-            _ = try? await model.client.postRaw(path: "nav/action", bodyJson: jsonString(["action": "arrived", "orderNo": st.orderNo]))
-            SpeechEngine.shared.speak(tr("已到达 \(st.name.isEmpty ? st.customerName : st.name)", "已到達 \(st.name.isEmpty ? st.customerName : st.name)", "Arrived at \(st.name.isEmpty ? st.customerName : st.name)"), force: true)
+            if !standalone { _ = try? await model.client.postRaw(path: "nav/action", bodyJson: jsonString(["action": "arrived", "orderNo": st.orderNo])) }
+            navSpeak(tr("已到达 \(st.name.isEmpty ? st.customerName : st.name)", "已到達 \(st.name.isEmpty ? st.customerName : st.name)", "Arrived at \(st.name.isEmpty ? st.customerName : st.name)"), force: true)
         }
         return r
     }
@@ -513,19 +826,26 @@ final class NavController: ObservableObject {
             stepIdx = -1
             nearStop = false
             let st = stops[idx]
-            SpeechEngine.shared.speak(tr("下一站：\(st.name.isEmpty ? st.customerName : st.name)", "下一站：\(st.name.isEmpty ? st.customerName : st.name)", "Next stop: \(st.name.isEmpty ? st.customerName : st.name)"), force: true)
-            await syncStops()
-            await saveSession(force: true)
+            navSpeak(tr("下一站：\(st.name.isEmpty ? st.customerName : st.name)", "下一站：\(st.name.isEmpty ? st.customerName : st.name)", "Next stop: \(st.name.isEmpty ? st.customerName : st.name)"), force: true)
+            if !standalone {
+                await syncStops()
+                await saveSession(force: true)
+            }
         } else {
+            if standalone {
+                stops[idx].arrived = true
+                return
+            }
             await finish()
         }
     }
 
     func holdCurrent() async {
         guard let model = model, let st = currentStop else { return }
+        if standalone { navError = tr("单站导航不支持暂缓，请使用未送达记录原因", "單站導航不支援暫緩，請使用未送達記錄原因", "Single-stop navigation does not support hold; record a reason instead."); return }
         _ = try? await model.client.postRaw(path: "nav/action", bodyJson: jsonString(["action": "hold", "orderNo": st.orderNo]))
         stops[idx].hold = true
-        SpeechEngine.shared.speak(tr("已暂缓当前站，稍后在路线页处理", "已暫緩目前站，稍後在路線頁處理", "Stop held. Handle it later on Route."), force: true)
+        navSpeak(tr("已暂缓当前站，稍后在路线页处理", "已暫緩目前站，稍後在路線頁處理", "Stop held. Handle it later on Route."), force: true)
         await syncStops()
         await advance()
     }
@@ -568,7 +888,7 @@ final class NavController: ObservableObject {
     // MARK: - nav/sync、nav/session
 
     func syncStops() async {
-        guard let model = model, active, serverNavSupported else { return }
+        guard let model = model, active, !standalone, serverNavSupported else { return }
         guard !stops.isEmpty else { return }
         let fromIdx = min(idx, stops.count - 1)
         let remainOrderNos = stops[fromIdx...].compactMap { $0.orderNo == "home" ? nil : $0.orderNo }
@@ -589,7 +909,7 @@ final class NavController: ObservableObject {
     }
 
     func saveSession(force: Bool) async {
-        guard let model = model, active, serverNavSupported, !busySession else { return }
+        guard let model = model, active, !standalone, serverNavSupported, !busySession else { return }
         busySession = true
         lastSessionSave = Date()
         defer { busySession = false }
@@ -665,7 +985,8 @@ final class NavController: ObservableObject {
             routeRev += 1
             stepIdx = -1
             updateGuide()
-            SpeechEngine.shared.speak(tr("已恢复上次导航，当前第 \(idx + 1) 站", "已恢復上次導航，目前第 \(idx + 1) 站", "Navigation restored at stop \(idx + 1)"), force: true)
+            groupStops()
+            navSpeak(tr("已恢复上次导航，当前第 \(idx + 1) 站", "已恢復上次導航，目前第 \(idx + 1) 站", "Navigation restored at stop \(idx + 1)"), force: true)
         } catch {
             if error.cStatus == 404 { serverNavSupported = false; return }
             _ = model.handleCommon(error)
@@ -675,7 +996,7 @@ final class NavController: ObservableObject {
     // MARK: - 到站通知（arrival-notice sync → evaluate）
 
     private func arrivalTick() {
-        guard let model = model, active, !busyArrival, let st = currentStop, st.orderNo != "home", curLat != 0 || curLng != 0 else { return }
+        guard let model = model, active, !standalone, !busyArrival, let st = currentStop, st.orderNo != "home", curLat != 0 || curLng != 0 else { return }
         busyArrival = true
         lastArrivalAt = Date()
         let orderNo = st.orderNo, orderNos = st.orderNos.isEmpty ? [st.orderNo] : st.orderNos
@@ -715,25 +1036,45 @@ final class NavController: ObservableObject {
     private func applyArrival(_ session: [String: Any], announce: String, fallbackName: String, orderNo: String) {
         let ctx = jDict(session["context"])
         let nm = jStr(ctx["name"]).isEmpty ? fallbackName : jStr(ctx["name"])
-        let sid = jStr(session["id"])
+        let sid = jStr(session["id"]).isEmpty ? jStr(session["sessionId"]) : jStr(session["id"])
         let answered = jBool(session["answered"]) || jBool(session["connected"]) || jStr(session["status"]) == "answered" || jStr(session["state"]) == "answered"
         let rawStatus = jStr(session["status"]).isEmpty ? jStr(session["state"]) : jStr(session["status"])
-        let statusText: String
-        if answered {
-            statusText = tr("客户已接听", "客戶已接聽", "Customer answered")
-        } else if rawStatus == "failed" || rawStatus == "declined" || rawStatus == "no_answer" {
-            statusText = tr("客户未接听", "客戶未接聽", "No answer")
-        } else if rawStatus == "completed" || rawStatus == "ended" {
-            statusText = tr("通知已结束", "通知已結束", "Notice ended")
+        let choice = jStr(session["choice"])
+        let stopNo = max(1, jInt(ctx["stopNo"]))
+        let itemCount = max(1, jInt(ctx["count"]))
+        let hasRec = jBool(session["hasRecording"])
+        let isFinal = jBool(session["final"]) || rawStatus == "completed" || rawStatus == "ended" || rawStatus == "failed" || rawStatus == "no_answer" || rawStatus == "declined" || (rawStatus == "choice" && !choice.isEmpty)
+        let stopLabel = tr("第 \(stopNo) 站 ", "第 \(stopNo) 站 ", "Stop \(stopNo) ") + nm + (itemCount > 1 ? tr("（\(itemCount)件）", "（\(itemCount)件）", " (\(itemCount) items)") : "")
+        var statusText: String
+        if rawStatus == "choice" || !choice.isEmpty {
+            if choice == "1" { statusText = tr("\(stopLabel) · 方便路边接货", "\(stopLabel) · 方便路邊接貨", "\(stopLabel) · roadside pickup") }
+            else if choice == "2" { statusText = tr("\(stopLabel) · 需几分钟", "\(stopLabel) · 需幾分鐘", "\(stopLabel) · a few minutes") }
+            else if choice == "3" || !choice.isEmpty { statusText = tr("\(stopLabel) · 现在不便接货", "\(stopLabel) · 現在不便接貨", "\(stopLabel) · cannot receive now") }
+            else { statusText = tr("正在通知客户…", "正在通知客戶…", "Contacting customer…") }
+        } else if rawStatus == "no_answer" {
+            statusText = tr("\(stopLabel) · 未接听/未选", "\(stopLabel) · 未接聽/未選", "\(stopLabel) · no answer / no choice")
+        } else if rawStatus == "failed" || rawStatus == "declined" {
+            statusText = tr("\(stopLabel) · 未通知到", "\(stopLabel) · 未通知到", "\(stopLabel) · not notified")
+        } else if answered || rawStatus == "answered" || rawStatus == "completed" || rawStatus == "ended" {
+            statusText = tr("\(stopLabel) · 已接听", "\(stopLabel) · 已接聽", "\(stopLabel) · answered")
         } else {
-            statusText = tr("正在通知客户…", "正在通知客戶…", "Notifying customer…")
+            statusText = tr("\(stopLabel) · 正在通知…", "\(stopLabel) · 正在通知…", "\(stopLabel) · contacting…")
         }
-        let text = announce.isEmpty ? statusText : announce
-        arrivalInfo = SArrivalNoticeInfo(orderNo: orderNo, customerName: nm, status: answered ? "answered" : rawStatus, text: text, sessionId: sid, at: Date())
+        let text = announce.isEmpty ? statusText : statusText + " · " + announce
+        let info = SArrivalNoticeInfo(orderNo: orderNo, customerName: nm, status: rawStatus.isEmpty ? (answered ? "answered" : "") : rawStatus, text: text, sessionId: sid, at: Date(), hasRecording: hasRec, choice: choice, stopNo: stopNo, itemCount: itemCount, isFinal: isFinal)
+        arrivalInfo = info
+        if sid.isEmpty {
+            arrivalNotices = [info]
+        } else if let i = arrivalNotices.firstIndex(where: { $0.sessionId == sid || $0.orderNo == orderNo }) {
+            arrivalNotices[i] = info
+        } else {
+            arrivalNotices.insert(info, at: 0)
+            if arrivalNotices.count > 3 { arrivalNotices = Array(arrivalNotices.prefix(3)) }
+        }
         if !sid.isEmpty, !arrivalSeen.contains(sid) {
             arrivalSeen.insert(sid)
             if !announce.isEmpty {
-                SpeechEngine.shared.speak(announce, force: true)
+                navSpeak(announce, force: true)
             }
         }
     }
@@ -820,10 +1161,20 @@ final class NavController: ObservableObject {
                         severity: jInt(e["severity"]),
                         lat: la, lng: ln,
                         title: jStr(e["title"]).isEmpty ? jStr(e["name"]) : jStr(e["title"]),
-                        road: jStr(e["road"])
+                        road: jStr(e["road"]).isEmpty ? jStr(jDict(e["road"] ?? [:])["name"]) : jStr(e["road"]),
+                        desc: jStr(e["description"]).isEmpty ? (jStr(e["detail"]).isEmpty ? jStr(e["message"]) : jStr(e["detail"])) : jStr(e["description"]),
+                        source: jStr(e["source"]).isEmpty ? jStr(e["provider"]) : jStr(e["source"]),
+                        onRoute: false
                     ))
                 }
-                self.trafficEvents = evs
+                // 本地标注：离路线 30 米内视为在路线上
+                var marked: [STrafficEvent] = []
+                for var e in evs {
+                    if let pj = NavGeo.project(lat: e.lat, lng: e.lng, route: rt), pj.dist <= 30 { e.onRoute = true }
+                    marked.append(e)
+                }
+                self.trafficEvents = marked
+                self.trafficDetail = marked.filter { $0.onRoute }.sorted { $0.severity > $1.severity }
                 if evs.isEmpty { self.trafficOnRoute = 0; return }
                 // 本地先算一次（离路线 30 米内视为在路线上）
                 var localCount = 0
@@ -849,6 +1200,11 @@ final class NavController: ObservableObject {
         }
     }
 
+    func avoidEvent(_ id: String) async {
+        let others = trafficEvents.filter { $0.onRoute && $0.id != id }.map { $0.id }
+        await replan(auto: false, avoidEvents: others + [id])
+    }
+
     func avoidTrafficAndReplan() async {
         let ids = trafficEvents.filter { e in
             guard let rt = route else { return false }
@@ -868,6 +1224,8 @@ final class NavController: ObservableObject {
             "steps": true,
             "overview": "full",
             "alternatives": false,
+            "avoidHighway": avoidHighway,
+            "avoidToll": avoidToll,
         ]
         if !avoidEvents.isEmpty { body["avoidEvents"] = avoidEvents }
         do {
@@ -895,7 +1253,7 @@ final class NavController: ObservableObject {
             dist += d
             let idxNo = min(i - 1, stops.count - 1)
             let nm = idxNo >= 0 ? stops[idxNo].name : ""
-            steps.append(SNavStep(distance: d, duration: d / 10.0, name: nm, type: "continue", modifier: "straight", instruction: tr("前往 \(nm)", "前往 \(nm)", "Head to \(nm)")))
+            steps.append(SNavStep(distance: d, duration: d / 10.0, name: nm, type: "continue", modifier: "straight", instruction: tr("前往 \(nm)", "前往 \(nm)", "Head to \(nm)"), laneSets: []))
         }
         let leg = SNavLeg(distance: dist, duration: dist / 10.0, steps: steps)
         return SNavRoute(coords: cs, legs: [leg], distance: dist, duration: dist / 10.0)

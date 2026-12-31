@@ -17,6 +17,8 @@ struct RouteMapView: UIViewRepresentable {
     var follow: Bool = false
     var headingUp: Bool = false
     var fitToken: Int = 0
+    var zoomToken: Int = 0
+    var zoomDir: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -64,6 +66,16 @@ struct RouteMapView: UIViewRepresentable {
                 a.glyph = p.glyph
                 map.addAnnotation(a)
             }
+        }
+
+        // 2.5) 缩放按钮/回正（P1-33）
+        if c.lastZoomToken != zoomToken && zoomDir != 0 {
+            c.lastZoomToken = zoomToken
+            var region = map.region
+            let factor = zoomDir > 0 ? 0.55 : 1.8
+            region.span.latitudeDelta = max(0.0015, min(30.0, region.span.latitudeDelta * factor))
+            region.span.longitudeDelta = max(0.0015, min(30.0, region.span.longitudeDelta * factor))
+            map.setRegion(region, animated: true)
         }
 
         // 3) 自身位置标注（复用同一实例，避免闪烁）
@@ -119,6 +131,7 @@ struct RouteMapView: UIViewRepresentable {
         var routeKey = ""
         var pinKey = ""
         var fitToken = -1
+        var lastZoomToken = 0
         var needsFit = true
         var lastFollow = false
         var courierAnn: CourierAnnotation?

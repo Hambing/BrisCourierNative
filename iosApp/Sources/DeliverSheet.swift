@@ -16,12 +16,20 @@ struct DeliverSheet: View {
     @State private var ordersExpanded = false
     @State private var showUndeliver = false
     @State private var savingPhotos = false
+    @State private var scrollTarget: String? = nil
 
     private var pkg: SPackage? { card.pkg }
     private var rep: SOrder { card.rep }
     private var isProofOnly: Bool { pkg?.isDeliveredAll ?? false }
     private var cashRequired: Bool { pkg?.cashRequired ?? false }
     private var cashTotal: Double { pkg?.cashTotal ?? 0 }
+
+    private func friendlyError(_ msg: String) -> String {
+        if msg.contains("登录已失效") || msg.contains("登录状态已失效") || msg.contains("重新登录") {
+            return tr("登录状态已失效，请重新登录", "登入狀態已失效，請重新登入", "Session expired. Please sign in again.")
+        }
+        return msg
+    }
 
     var body: some View {
         let p = model.p
@@ -48,6 +56,7 @@ struct DeliverSheet: View {
                 .padding(.top, 16)
                 .padding(.bottom, 8)
 
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if !errorMsg.isEmpty {
@@ -96,6 +105,10 @@ struct DeliverSheet: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 16)
+                }
+                .onChange(of: scrollTarget) { t in
+                    if let t = t { withAnimation { proxy.scrollTo(t, anchor: .center) } }
+                }
                 }
 
                 VStack(spacing: 8) {
@@ -175,7 +188,8 @@ struct DeliverSheet: View {
             onDone?()
             dismiss()
         } else {
-            errorMsg = r.1
+            errorMsg = friendlyError(r.1)
+            Task { await model.refreshBundle(silent: true) }
         }
     }
 
@@ -214,6 +228,16 @@ struct DeliverSheet: View {
                     }
                 }
             }
+            if let pk = pkg, !pk.pendingOrderNos.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(tr("待签收/待补订单（\(pk.pendingOrderNos.count) 单）", "待簽收/待補訂單（\(pk.pendingOrderNos.count) 單）", "Pending orders (\(pk.pendingOrderNos.count))"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(p.accent)
+                    Text(pk.pendingOrderNos.joined(separator: "、"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(p.sub)
+                }
+            }
             if cashRequired || cashTotal > 0 {
                 HStack(spacing: 6) {
                     Image(systemName: "banknote.fill").foregroundColor(p.red)
@@ -225,8 +249,7 @@ struct DeliverSheet: View {
             if card.members.count > 1 {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { ordersExpanded.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
+                } label: {                    HStack(spacing: 6) {
                         Image(systemName: ordersExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(p.blue)
@@ -290,6 +313,11 @@ struct DeliverSheet: View {
     private var handoverSection: some View {
         let p = model.p
         return VStack(alignment: .leading, spacing: 8) {
+            if !errorMsg.isEmpty && handover.isEmpty {
+                Text(errorMsg)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(p.red)
+            }
             Text(tr("交付场景（必选）", "交付場景（必選）", "Handover (required)"))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(p.text)
@@ -312,12 +340,14 @@ struct DeliverSheet: View {
             }
         }
         .card(p)
+        .id("handover")
     }
 
     private func submit() async {
         errorMsg = ""
         if !isProofOnly && handover.isEmpty {
             errorMsg = tr("请先选择交付场景", "請先選擇交付場景", "Choose a handover option")
+            scrollTarget = "handover"
             return
         }
         if cashRequired && deliveryPhotos.isEmpty {
@@ -341,7 +371,8 @@ struct DeliverSheet: View {
             onDone?()
             dismiss()
         } else {
-            errorMsg = result.1
+            errorMsg = friendlyError(result.1)
+            Task { await model.refreshBundle(silent: true) }
         }
     }
 }
@@ -411,6 +442,11 @@ struct ProofSheet: View {
                                         if pk.isMissingCash { Pill(text: tr("缺现金照", "缺現金照", "Missing cash"), color: p.red) }
                                     }
                                 }
+                                if !pk.pendingOrderNos.isEmpty {
+                                    Text(tr("待签收/待补订单：", "待簽收/待補訂單：", "Pending orders: ") + pk.pendingOrderNos.joined(separator: "、"))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(p.accent)
+                                }
                             }
                         }
                         .card(p)
@@ -469,8 +505,11 @@ struct ProofSheet: View {
                                         deliveryPhotos = []
                                         cashPhotos = []
                                         await model.refreshBundle(silent: true)
+                                        dismiss()
                                     } else {
-                                        errorMsg = r.1
+                                        let msg = r.1
+                                        errorMsg = (msg.contains("登录已失效") || msg.contains("登录状态已失效")) ? tr("登录状态已失效，请重新登录", "登入狀態已失效，請重新登入", "Session expired. Please sign in again.") : msg
+                                        await model.refreshBundle(silent: true)
                                     }
                                 }
                             } label: {

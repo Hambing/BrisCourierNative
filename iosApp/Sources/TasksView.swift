@@ -47,7 +47,7 @@ struct ActionBtn: View {
 
 struct TasksView: View {
     @EnvironmentObject var model: AppModel
-    @State private var filter: TaskFilter = .todo
+    @State private var filter: TaskFilter = .all
     @State private var waveKey: String = ""
     @State private var selectedIds = Set<String>()
     @State private var pickConfirm: STaskCard? = nil
@@ -74,8 +74,10 @@ struct TasksView: View {
     private func syncTripFromBundle() {
         if tripCacheKey == tripSyncKey { return }
         tripCacheKey = tripSyncKey
-        if let t = model.bundle?.trip, t.waveKey == tripWave || tripWave.isEmpty {
+        if let t = model.bundle?.trip, t.isSaved, t.waveKey == tripWave || (t.isSaved && tripWave.isEmpty) {
             tripSel = Set(t.orderNos)
+        } else if let b = model.bundle, let w = b.waves.first(where: { $0.key == b.activeWaveKey }) {
+            tripSel = Set(b.taskCards().filter { b.cardInWave($0, wave: w) && !$0.isFuture && !$0.isHistoric && !$0.allDone }.map { $0.rep.orderNo })
         } else {
             tripSel = []
         }
@@ -154,7 +156,28 @@ struct TasksView: View {
     }
 
     private var pendingPickCards: [STaskCard] {
-        displayCards.filter { $0.isPendingPickup && !$0.isFuture && !$0.isHistoric }
+        displayCards.filter { $0.anyAssigned && !$0.isFuture && !$0.isHistoric }
+    }
+
+    private var activeWave: SWave? {
+        let k = tripWave
+        return model.bundle?.waves.first(where: { $0.key == k })
+    }
+
+    private var tripTotalPackages: Int {
+        (model.bundle?.pendingPackageCount ?? 0) + (model.bundle?.pickedPackageCount ?? 0)
+    }
+
+    private var tripTotalOrders: Int {
+        model.bundle?.taskCards().filter { !$0.isHistoric && !$0.isFuture }.reduce(0) { $0 + max($1.members.count, $1.pkg?.orderCount ?? 0) } ?? 0
+    }
+
+    private func tripTier() -> String {
+        let seen = model.bundle?.taskCards().filter { !$0.isHistoric && !$0.isFuture }.compactMap { $0.rep.tier }.filter { !$0.isEmpty } ?? []
+        if seen.contains("core") { return tr("3小时达", "3小時達", "3h delivery") }
+        if seen.contains("sameday") { return tr("当日达", "當日達", "Same-day") }
+        if seen.contains("far") { return tr("夜间班", "夜間班", "Night batch") }
+        return ""
     }
 
     var body: some View {
@@ -166,12 +189,17 @@ struct TasksView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         DutyCard()
                         kpiRow
+                        topHints
                         waveChips
                         filterBar
                         batchBar
                         if displayCards.isEmpty {
                             emptyView
                         } else {
+                            if (model.bundle?.waves.isEmpty ?? true) && !displayCards.isEmpty {
+                                Text(tr("波次信息同步中，请刷新", "波次資訊同步中，請重新整理", "Wave info syncing, please refresh"))
+                                    .font(.system(size: 11)).foregroundColor(p.blue)
+                            }
                             LazyVStack(spacing: 12) {
                                 ForEach(Array(cardGroups.enumerated()), id: \.offset) { _, g in
                                     let st = waveGroupState(g.cards)
@@ -184,11 +212,12 @@ struct TasksView: View {
                                     }
                                     .padding(.top, 2)
                                     ForEach(g.cards) { card in
+                                        let inSelWave = activeWave.map { model.bundle?.cardInWave(card, wave: $0) ?? false } ?? true
                                         TaskCardRow(
                                             card: card,
-                                            selectable: card.isPendingPickup && !card.isFuture && !card.isHistoric,
+                                            selectable: card.anyAssigned && !card.isFuture && !card.isHistoric,
                                             isSelected: selectedIds.contains(card.id),
-                                            showTripToggle: !card.isFuture && !card.isHistoric && !card.isPendingPickup && !card.members.allSatisfy { $0.isFinished },
+                                            showTripToggle: inSelWave && (card.anyAssigned || card.anyOut) && !card.isFuture && !card.isHistoric && !card.allDone,
                                             tripOn: tripSel.contains(card.rep.orderNo),
                                             onToggle: { toggleSelect(card) },
                                             onTrip: { toggleTrip(card) },
@@ -196,7 +225,8 @@ struct TasksView: View {
                                             onArrive: { onArriveTap(card) },
                                             onDeliver: { deliverTarget = card },
                                             onDefer: { undeliverTarget = card },
-                                            onProof: { proofTarget = card }
+                                            onProof: { proofTarget = card },
+                                            onNav: { singleNav(card) }
                                         )
                                     }
                                 }
@@ -392,6 +422,48 @@ struct TasksView: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.line, lineWidth: 1))
     }
 
+    /// 顶部全局提示条（P1-01 / P1-02）
+    private var topHints: some View {
+        let p = model.p
+        let b = model.bundle
+        let bc = b?.breakEvenOrders ?? 8
+        let tier = tripTier()
+        let pkgN = tripTotalPackages
+        let ordN = tripTotalOrders
+        let hMin = b?.tripTargetHoursMin ?? 2.5
+        let hMax = b?.tripTargetHoursMax ?? 3.0
+        return VStack(alignment: .leading, spacing: 6) {
+            if pkgN > 0 || ordN > 0 {
+                Text(tr("本趟 \(pkgN) 包 / \(ordN) 单 · 盈亏平衡目标 \(bc) 单" + (tier.isEmpty ? "" : " · \(tier)") + " · 含往返约 \(String(format: "%.1f", hMin))–\(String(format: "%.1f", hMax)) 小时",
+                        "本趟 \(pkgN) 包 / \(ordN) 單 · 損益平衡目標 \(bc) 單" + (tier.isEmpty ? "" : " · \(tier)") + " · 含往返約 \(String(format: "%.1f", hMin))–\(String(format: "%.1f", hMax)) 小時",
+                        "\(pkgN) pkg / \(ordN) orders · target \(bc) orders" + (tier.isEmpty ? "" : " · \(tier)") + " · ~\(String(format: "%.1f", hMin))–\(String(format: "%.1f", hMax)) h incl. return"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(p.text)
+            }
+            if let h = b?.historicCount, h > 0 {
+                Text(tr("历史单 \(h) 单（仅查看凭证与记录）", "歷史單 \(h) 單（僅查看憑證與記錄）", "Historic orders: \(h) (view proof only)"))
+                    .font(.system(size: 11)).foregroundColor(p.sub)
+            }
+            if let f = b?.futureCount, f > 0 {
+                Text(tr("次日单 \(f) 单（按配送日送达）", "次日單 \(f) 單（按配送日送達）", "Next-day orders: \(f)"))
+                    .font(.system(size: 11)).foregroundColor(p.blue)
+            }
+            if let pr = b?.priorityCount, pr > 0 {
+                Text(tr("⚡ 优先配送 \(pr) 单", "⚡ 優先配送 \(pr) 單", "⚡ Priority orders: \(pr)"))
+                    .font(.system(size: 11, weight: .semibold)).foregroundColor(p.red)
+            }
+            if model.nav.active {
+                Text(tr("🟢 已送达 · 🔵 待送达", "🟢 已送達 · 🔵 待送達", "🟢 Delivered · 🔵 Pending"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(p.sub)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.line, lineWidth: 1))
+    }
+
     private var waveChips: some View {
         let p = model.p
         let waves = model.bundle?.waves ?? []
@@ -399,25 +471,52 @@ struct TasksView: View {
             HStack(spacing: 8) {
                 waveChip(key: "", label: tr("全部波次", "全部波次", "All waves"))
                 ForEach(waves, id: \.key) { w in
-                    waveChip(key: w.key, label: w.label)
+                    waveChip(key: w.key, label: w.label, wave: w)
                 }
             }
         }
     }
 
-    private func waveChip(key: String, label: String) -> some View {
+    private func waveSub(_ w: SWave?) -> String {
+        let cards: [STaskCard]
+        if let w = w {
+            let members = Set(w.memberOrderNos + w.repOrderNos)
+            cards = model.cards.filter { !$0.isHistoric && !$0.isFuture && (members.contains($0.rep.orderNo) || $0.members.contains { members.contains($0.orderNo) }) }
+        } else {
+            cards = model.cards.filter { !$0.isHistoric && !$0.isFuture }
+        }
+        if cards.isEmpty { return "" }
+        let state: String
+        if w?.hasOut == true || cards.contains(where: { $0.anyOut }) { state = tr("配送中", "配送中", "Out") }
+        else if (w?.hasPacking == true) || (cards.contains(where: { $0.anyPacking }) && !cards.contains(where: { $0.anyAssigned })) { state = tr("打包中", "打包中", "Packing") }
+        else if w?.hasAssigned == true || cards.contains(where: { $0.anyAssigned }) { state = tr("待取货", "待取貨", "To pick") }
+        else if cards.allSatisfy({ $0.allDone }) { state = tr("已完成", "已完成", "Done") }
+        else { state = tr("已结束", "已結束", "Ended") }
+        let unpicked = cards.filter { c in c.members.contains { $0.status == "assigned" } && !c.anyPacking }.reduce(0) { $0 + max($1.members.filter { $0.status == "assigned" }.count, 1) }
+        if unpicked > 0 { return "\(state) · " + tr("未取货 \(unpicked)", "未取貨 \(unpicked)", "\(unpicked) unpicked") }
+        let pkgCount = cards.count
+        return pkgCount > 0 ? "\(state) · \(pkgCount) 包" : state
+    }
+
+    private func waveChip(key: String, label: String, wave: SWave? = nil) -> some View {
         let p = model.p
         let active = waveKey == key
         return Button {
             waveKey = key
         } label: {
-            Text(label)
-                .font(.system(size: 12, weight: active ? .semibold : .regular))
-                .foregroundColor(active ? .white : p.sub)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(active ? p.blue : p.card))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(active ? Color.clear : p.line, lineWidth: 1))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                    .foregroundColor(active ? .white : p.text)
+                let sub = waveSub(wave)
+                if !sub.isEmpty {
+                    Text(sub).font(.system(size: 10)).foregroundColor(active ? .white.opacity(0.85) : p.sub)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(active ? p.blue : p.card))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(active ? Color.clear : p.line, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -461,43 +560,61 @@ struct TasksView: View {
 
     private var batchBar: some View {
         let p = model.p
-        let others = displayCards.filter { selectedIds.contains($0.id) && $0.isPendingPickup }
-        if pendingPickCards.isEmpty { return AnyView(EmptyView()) }
+        let candidates = pendingPickCards
+        let others = displayCards.filter { selectedIds.contains($0.id) && $0.anyAssigned && !$0.isFuture && !$0.isHistoric }
         let testMode = model.bundle?.isTestMode == true
-        return AnyView(
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    ActionBtn(title: tr("全选待取", "全選待取", "Select all"), color: p.blue, disabled: batchBusy) {
-                        for c in pendingPickCards { selectedIds.insert(c.id) }
-                    }
-                    ActionBtn(title: tr("批量取货（\(others.count)）", "批量取貨（\(others.count)）", "Pick up (\(others.count))"), color: p.accent, filled: true, disabled: batchBusy || others.isEmpty) {
-                        Task { await runBatchPickup(others) }
-                    }
+        let testCands = model.testPickupCandidates()
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ActionBtn(title: tr("全选待取", "全選待取", "Select all"), color: p.blue, disabled: batchBusy || candidates.isEmpty) {
+                    for c in candidates { selectedIds.insert(c.id) }
                 }
-                // P1-16 仅测试模式提供"⚡ 测试：一键全部取货"
-                if testMode || model.testMode {
-                    let pkgCount = pendingPickCards.count
-                    let orderCount = pendingPickCards.reduce(0) { $0 + max($1.members.count, $1.pkg?.orderCount ?? 0) }
-                    ActionBtn(title: tr("⚡ 测试：一键全部取货（\(pkgCount) 包 / \(orderCount) 单）", "⚡ 測試：一鍵全部取貨（\(pkgCount) 包 / \(orderCount) 單）", "⚡ Test: pick up all (\(pkgCount) pkg / \(orderCount) orders)"), color: p.red, filled: true, disabled: batchBusy || pendingPickCards.isEmpty) {
-                        showPickupAllConfirm = true
-                    }
+                ActionBtn(title: tr("批量取货（\(others.count)）", "批量取貨（\(others.count)）", "Pick up (\(others.count))"), color: p.accent, filled: true, disabled: batchBusy || others.isEmpty) {
+                    Task { await runBatchPickup(others) }
                 }
             }
-        )
+            if testMode || model.testMode {
+                let pkgCount = testCands.count
+                let orderCount = testCands.reduce(0) { $0 + max($1.members.count, $1.pkg?.orderCount ?? 0) }
+                ActionBtn(title: pkgCount > 0
+                          ? tr("⚡ 测试：一键全部取货（\(pkgCount) 包 / \(orderCount) 单）", "⚡ 測試：一鍵全部取貨（\(pkgCount) 包 / \(orderCount) 單）", "⚡ Test: pick up all (\(pkgCount) pkg / \(orderCount) orders)")
+                          : tr("⚡ 测试：暂无待取货", "⚡ 測試：暫無待取貨", "⚡ Test: nothing to pick up"),
+                          color: p.red, filled: true, disabled: batchBusy || testCands.isEmpty) {
+                    showPickupAllConfirm = true
+                }
+            }
+            // 常驻扫码 / 手工输入入口（P1-09）
+            Button {
+                showScanner = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "keyboard").font(.system(size: 12))
+                    Text(tr("输入或扫描取货码（ORD / SO / PK）", "輸入或掃描取貨碼（ORD / SO / PK）", "Enter / scan code (ORD / SO / PK)"))
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                }
+                .foregroundColor(p.sub)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.field))
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private var emptyView: some View {
         let p = model.p
         return VStack(spacing: 10) {
             Image(systemName: "tray").font(.system(size: 34)).foregroundColor(p.sub)
-            Text(tr("当前筛选下没有任务", "目前篩選下沒有任務", "No tasks in this filter"))
+            Text(model.taskPhotoFilterMissing
+                 ? tr("没有待补照片的已送达包裹", "沒有待補照片的已送達包裹", "No delivered packages need photos")
+                 : tr("当前筛选下没有任务", "目前篩選下沒有任務", "No tasks in this filter"))
                 .font(.system(size: 14))
                 .foregroundColor(p.sub)
-            if !model.taskPhotoFilterMissing && (filter == .todo || filter == .all) {
+            if !model.taskPhotoFilterMissing && (filter == .todo || filter == .all) && model.selfClaimEnabled {
                 Button {
                     showScanner = true
                 } label: {
-                    Text(model.selfClaimEnabled ? tr("📷 扫码接单", "📷 掃碼接單", "📷 Scan to claim") : tr("📷 扫码取货", "📷 掃碼取貨", "📷 Scan to pick up"))
+                    Text(tr("📷 扫码接单", "📷 掃碼接單", "📷 Scan to claim"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 20)
@@ -537,10 +654,17 @@ struct TasksView: View {
     }
 
     private func onPickupTap(_ card: STaskCard) {
-        if card.pkg?.pickupNeedsConfirm == true || card.pkg?.needsConfirm == true {
-            pickConfirm = card
-        } else {
-            Task { await runPickup(card) }
+        pickConfirm = card
+    }
+
+    private func singleNav(_ card: STaskCard) {
+        Task {
+            let r = await model.nav.startSingle(card: card)
+            if r.0 {
+                model.activeTab = 2
+            } else {
+                model.fail(r.1)
+            }
         }
     }
 
@@ -591,6 +715,7 @@ struct TaskCardRow: View {
     let onDeliver: () -> Void
     let onDefer: () -> Void
     let onProof: () -> Void
+    var onNav: () -> Void = {}
 
     private var pk: SPackage? { card.pkg }
     private var rep: SOrder { card.rep }
@@ -624,6 +749,9 @@ struct TaskCardRow: View {
         return VStack(alignment: .leading, spacing: 9) {
             hintBars(p)
             header(p)
+            if card.anyPacking && !card.anyOut {
+                hintBar(tr("🧑‍🍳 厨房打包中 · 打包完成后才开放取货", "🧑‍🍳 廚房打包中 · 打包完成後才開放取貨", "🧑‍🍳 Packing · pickup opens after packing"), color: p.blue)
+            }
             customerRow(p)
             addressRow(p)
             if !rep.note.isEmpty {
@@ -631,8 +759,10 @@ struct TaskCardRow: View {
                     .font(.system(size: 12))
                     .foregroundColor(p.accent)
             }
-            if ms.count > 1 {
-                membersList(p)
+            if ms.count > 1 || (pk?.orderCount ?? 0) > 1 {
+                Text(ms.map { $0.orderNo }.joined(separator: " · "))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(p.sub)
             }
             moneyAndMeta(p)
             if allFinished || pk?.isNeedsFix == true || proofCount > 0 {
@@ -715,45 +845,67 @@ struct TaskCardRow: View {
         .opacity(model.nav.active ? 0.55 : 1)
     }
 
+    private func navStopBadge() -> String? {
+        guard model.nav.active else { return nil }
+        guard let stop = model.nav.stops.first(where: { s in
+            s.orderNo == rep.orderNo || s.packageNo == pk?.packageNo || ms.contains(where: { $0.orderNo == s.orderNo })
+        }) else { return nil }
+        return stop.arrived ? tr("导航已送达", "導航已送達", "Nav delivered") : tr("导航待送达", "導航待送達", "Nav pending")
+    }
+
+    private func statusInfo(_ p: AppPalette) -> (String, Color) {
+        if card.allDone {
+            let allCompleted = ms.allSatisfy { $0.status == "completed" }
+            return (allCompleted ? tr("已完成", "已完成", "Completed") : tr("已送达", "已送達", "Delivered"), p.green)
+        }
+        if card.anyOut { return (tr("配送中", "配送中", "Out for delivery"), p.blue) }
+        if card.anyAssigned { return (tr("待取货", "待取貨", "To pick up"), p.accent) }
+        if card.anyPacking { return (tr("打包中", "打包中", "Packing"), p.blue) }
+        return (rep.statusText, p.sub)
+    }
+
+    static func tierText(_ t: String) -> String {
+        switch t {
+        case "core": return tr("3小时达", "3小時達", "3h delivery")
+        case "sameday": return tr("当日达", "當日達", "Same-day")
+        case "far": return tr("夜间班", "夜間班", "Night batch")
+        default: return t.isEmpty ? "" : t
+        }
+    }
+
     // 头部：包裹号 / 合并单数 / 状态 / 标记
     private func header(_ p: AppPalette) -> some View {
         var title = tr("订单 \(rep.orderNo)", "訂單 \(rep.orderNo)", "Order \(rep.orderNo)")
         if let k = pk, !k.packageNo.isEmpty {
             title = tr("包裹 \(k.packageNo)", "包裹 \(k.packageNo)", "Package \(k.packageNo)")
         }
-        let statusText: String = allFinished ? rep.statusText : (!outMembers.isEmpty ? tr("配送中", "配送中", "Out for delivery") : (canPickup ? tr("待取货", "待取貨", "To pick up") : rep.statusText))
-        let statusColor: Color = allFinished ? p.green : (!outMembers.isEmpty ? p.blue : p.accent)
+        let si = statusInfo(p)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(p.text)
-                if ms.count > 1 || (pk?.orderCount ?? 0) > 1 {
-                    Pill(text: tr("合并 \(max(ms.count, pk?.orderCount ?? 0)) 单", "合併 \(max(ms.count, pk?.orderCount ?? 0)) 單", "\(max(ms.count, pk?.orderCount ?? 0)) orders"), color: p.blue)
+                if max(ms.count, pk?.orderCount ?? 0) > 1 {
+                    Pill(text: tr("同客合包 \(max(ms.count, pk?.orderCount ?? 0)) 单", "同客合包 \(max(ms.count, pk?.orderCount ?? 0)) 單", "\(max(ms.count, pk?.orderCount ?? 0)) orders"), color: p.blue)
                 }
                 Spacer()
-                Pill(text: statusText, color: statusColor)
+                Pill(text: si.0, color: si.1)
             }
             HStack(spacing: 5) {
-                if rep.isPriority { Pill(text: tr("加急", "加急", "Priority"), color: p.red) }
+                if rep.isPriority && !allFinished { Pill(text: tr("加急", "加急", "Priority"), color: p.red) }
                 if pk?.isDeferred == true || ms.contains(where: { $0.isDeferred }) {
                     Pill(text: tr("暂缓待处理", "暫緩待處理", "Deferred"), color: p.accent)
                 }
                 if ms.contains(where: { $0.isRedeliveryReady }) {
                     Pill(text: tr("重新派送", "重新派送", "Redelivery"), color: p.blue)
                 }
-                if card.isFuture {
-                    Pill(text: tr("次日单", "次日單", "Future"), color: p.sub)
-                }
-                if card.isHistoric {
-                    Pill(text: tr("历史单", "歷史單", "Historic"), color: p.sub)
-                }
-                if let w = rep.waveLabel.nilIfEmpty {
-                    Pill(text: w, color: p.sub)
-                }
-                if !rep.tier.isEmpty {
-                    Pill(text: "Tier " + rep.tier, color: p.blue)
-                }
+                if card.isFuture { Pill(text: tr("次日单", "次日單", "Future"), color: p.sub) }
+                if card.isHistoric { Pill(text: tr("历史单", "歷史單", "Historic"), color: p.sub) }
+                if card.merged { Pill(text: tr("同客合包", "同客合包", "Merged"), color: p.blue) }
+                if let w = rep.waveLabel.nilIfEmpty { Pill(text: w, color: p.sub) }
+                if let navBadge = navStopBadge() { Pill(text: navBadge, color: p.green) }
+                let tt = TaskCardRow.tierText(rep.tier)
+                if !tt.isEmpty { Pill(text: tt, color: p.blue) }
             }
         }
     }
@@ -859,6 +1011,31 @@ struct TaskCardRow: View {
                     Pill(text: rep.payMethod, color: p.sub)
                 }
             }
+            // P1-04 承诺送达
+            if !rep.promiseText.isEmpty {
+                Text(tr("承诺送达：", "承諾送達：", "Promised: ") + rep.promiseText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(p.text)
+            }
+            // P1-05 收款提示
+            HStack(spacing: 4) {
+                if totalCash > 0 || totalCashAll > 0 {
+                    Text(tr("💵 需收现金", "💵 需收現金", "💵 Cash to collect"))
+                        .font(.system(size: 12, weight: .semibold)).foregroundColor(p.red)
+                } else {
+                    Text(tr("已在线支付", "已在線支付", "Paid online"))
+                        .font(.system(size: 12)).foregroundColor(p.green)
+                }
+            }
+            // P1-05 待回程原因
+            if pk?.isDeferred == true || rep.isDeferred || ms.contains(where: { $0.isDeferred }) {
+                let reason = !rep.deferReason.isEmpty ? rep.deferReason : (ms.first(where: { !$0.deferReason.isEmpty })?.deferReason ?? "")
+                let ready = pk?.isRedeliveryReady == true || ms.contains(where: { $0.isRedeliveryReady })
+                Text(tr("待回程原因：", "待回程原因：", "Return reason: ") + (reason.isEmpty ? tr("未填写", "未填寫", "—") : reason)
+                     + " · " + (ready ? tr("客服已确认可回程", "客服已確認可回程", "CS confirmed return") : tr("等待客服确认", "等待客服確認", "Waiting CS")))
+                    .font(.system(size: 12))
+                    .foregroundColor(p.accent)
+            }
             let meta = metricsText()
             if !meta.isEmpty {
                 Text(meta)
@@ -895,6 +1072,13 @@ struct TaskCardRow: View {
         return parts.joined(separator: " · ")
     }
 
+    private func proofRowsOfCard() -> [SProofRow] {
+        guard let b = model.bundle else { return [] }
+        var rows: [SProofRow] = []
+        for m in ms { rows.append(contentsOf: b.proofs(forOrderNo: m.orderNo)) }
+        return rows
+    }
+
     private func proofRow(_ p: AppPalette) -> some View {
         let pk = self.pk
         var dCount = pk?.deliveryPhotoCount ?? 0
@@ -904,34 +1088,62 @@ struct TaskCardRow: View {
             cCount = ms.reduce(0) { $0 + $1.proofCashCount }
         }
         let needsFix = pk?.isNeedsFix == true || ms.contains { $0.hasPhotoIssue }
-        return HStack(spacing: 6) {
-            Image(systemName: needsFix ? "exclamationmark.triangle.fill" : "photo.on.rectangle")
-                .font(.system(size: 12))
-                .foregroundColor(needsFix ? p.red : p.sub)
-            Text(tr("交付照 \(dCount) · 现金照 \(cCount)", "交付照 \(dCount) · 現金照 \(cCount)", "Delivery \(dCount) · Cash \(cCount)"))
-                .font(.system(size: 12))
-                .foregroundColor(needsFix ? p.red : p.sub)
-            if needsFix {
-                if pk?.isMissingDelivery == true || (pk == nil && ms.contains { $0.proofDeliveryCount == 0 }) {
-                    Pill(text: tr("缺交付照", "缺交付照", "Missing delivery"), color: p.red)
+        let rows = proofRowsOfCard()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: needsFix ? "exclamationmark.triangle.fill" : "photo.on.rectangle")
+                    .font(.system(size: 12))
+                    .foregroundColor(needsFix ? p.red : p.sub)
+                Text(tr("交付照 \(dCount) · 现金照 \(cCount)", "交付照 \(dCount) · 現金照 \(cCount)", "Delivery \(dCount) · Cash \(cCount)"))
+                    .font(.system(size: 12))
+                    .foregroundColor(needsFix ? p.red : p.sub)
+                if !rows.isEmpty {
+                    Pill(text: tr("照片已上传 \(rows.count)", "照片已上傳 \(rows.count)", "Photos \(rows.count)"), color: p.green)
                 }
-                if pk?.isMissingCash == true || (pk == nil && ms.contains { $0.proofCashRequired && !$0.proofCashOk }) {
-                    Pill(text: tr("缺现金照", "缺現金照", "Missing cash"), color: p.red)
+                if needsFix {
+                    Pill(text: tr("缺照片", "缺照片", "Photo needed"), color: p.red)
+                    if pk?.isMissingDelivery == true || (pk == nil && ms.contains { $0.proofDeliveryCount == 0 }) {
+                        Pill(text: tr("缺交付照", "缺交付照", "Missing delivery"), color: p.red)
+                    }
+                    if pk?.isMissingCash == true || (pk == nil && ms.contains { $0.proofCashRequired && !$0.proofCashOk }) {
+                        Pill(text: tr("缺现金照", "缺現金照", "Missing cash"), color: p.red)
+                    }
+                }
+                Spacer()
+                Button {
+                    onProof()
+                } label: {
+                    Text(needsFix ? "📷 " + tr("立即补传照片", "立即補傳照片", "Add photos now") : tr("查看凭证", "查看憑證", "View proof"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(needsFix ? p.red : p.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill((needsFix ? p.red : p.blue).opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+            }
+            if !rows.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(rows.prefix(6)), id: \.id) { r in
+                            ProofThumbView(proof: r)
+                        }
+                    }
                 }
             }
-            Spacer()
-            Button {
-                onProof()
-            } label: {
-                Text(needsFix ? "📷 " + tr("立即补传照片", "立即補傳照片", "Add photos now") : tr("查看凭证", "查看憑證", "View proof"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(needsFix ? p.red : p.blue)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill((needsFix ? p.red : p.blue).opacity(0.14)))
-            }
-            .buttonStyle(.plain)
         }
+    }
+
+    private func navButtonInfo() -> (String, Bool, Color)? {
+        if card.isFuture || card.isHistoric || allFinished { return nil }
+        let p = model.p
+        let deferred = pk?.isDeferred == true || ms.contains(where: { $0.isDeferred })
+        let ready = pk?.isRedeliveryReady == true || ms.contains(where: { $0.isRedeliveryReady })
+        if deferred && !ready { return (tr("等待客服确认", "等待客服確認", "Waiting CS"), true, p.sub) }
+        if card.anyPacking && !card.anyOut { return (tr("等待厨房打包", "等待廚房打包", "Packing"), true, p.sub) }
+        if !card.anyOut && !card.allDone { return nil }
+        if ready { return (tr("回程派送", "回程派送", "Return trip"), false, p.accent) }
+        return (tr("导航", "導航", "Navigate"), false, p.blue)
     }
 
     private func actionRow(_ p: AppPalette) -> some View {
@@ -952,14 +1164,11 @@ struct TaskCardRow: View {
         if canPickup {
             buttons.append(AnyView(ActionBtn(title: tr("取货", "取貨", "Pick up"), color: p.accent, filled: true, action: onPickup)))
         }
-        if canArrive {
-            buttons.append(AnyView(ActionBtn(title: tr("到达", "到達", "Arrived"), color: p.blue, action: onArrive)))
-        }
         if canDeliver {
             buttons.append(AnyView(ActionBtn(title: tr("送达", "送達", "Delivered"), color: p.green, filled: true, action: onDeliver)))
         }
-        if canDefer {
-            buttons.append(AnyView(ActionBtn(title: tr("暂缓", "暫緩", "Defer"), color: p.accent, action: onDefer)))
+        if let nav = navButtonInfo() {
+            buttons.append(AnyView(ActionBtn(title: nav.0, color: nav.2, disabled: nav.1, action: onNav)))
         }
         if buttons.isEmpty { return AnyView(EmptyView()) }
         return AnyView(

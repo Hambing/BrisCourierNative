@@ -93,6 +93,17 @@ struct SNavLatLng {
     let lng: Double
 }
 
+struct SLaneInfo {
+    let indications: [String]
+    let valid: Bool?
+}
+
+struct SLaneSet {
+    let lat: Double
+    let lng: Double
+    let lanes: [SLaneInfo]
+}
+
 struct SNavStep {
     let distance: Double
     let duration: Double
@@ -100,6 +111,7 @@ struct SNavStep {
     let type: String
     let modifier: String
     let instruction: String
+    let laneSets: [SLaneSet]
 }
 
 struct SNavLeg {
@@ -238,13 +250,31 @@ enum NavGeo {
                 let type = jStr(man["type"])
                 let modifier = jStr(man["modifier"])
                 let name = jStr(sd["name"])
+                var laneSets: [SLaneSet] = []
+                for intItem in jArr(sd["intersections"]) {
+                    let it = jDict(intItem)
+                    let loc = jArr(it["location"])
+                    guard loc.count >= 2 else { continue }
+                    let lng = jDbl(loc[0]), lat = jDbl(loc[1])
+                    if lat == 0 && lng == 0 { continue }
+                    var lanes: [SLaneInfo] = []
+                    for laneItem in jArr(it["lanes"]) {
+                        let l = jDict(laneItem)
+                        let inds = jStrings(l["indications"]).map { $0.lowercased().trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                        if inds.isEmpty { continue }
+                        let valid: Bool? = l["valid"] == nil ? nil : jBool(l["valid"])
+                        lanes.append(SLaneInfo(indications: inds, valid: valid))
+                    }
+                    if !lanes.isEmpty { laneSets.append(SLaneSet(lat: lat, lng: lng, lanes: lanes)) }
+                }
                 steps.append(SNavStep(
                     distance: jDbl(sd["distance"]),
                     duration: jDbl(sd["duration"]),
                     name: name,
                     type: type,
                     modifier: modifier,
-                    instruction: instruction(type: type, modifier: modifier, name: name)
+                    instruction: instruction(type: type, modifier: modifier, name: name),
+                    laneSets: laneSets
                 ))
             }
             if !steps.isEmpty {
@@ -284,7 +314,7 @@ struct SNavCustomer {
     let updatedAt: String
 }
 
-struct STrafficEvent {
+struct STrafficEvent: Identifiable {
     let id: String
     let type: String
     let severity: Int
@@ -292,6 +322,9 @@ struct STrafficEvent {
     let lng: Double
     let title: String
     let road: String
+    var desc: String = ""
+    var source: String = ""
+    var onRoute: Bool = false
 }
 
 struct SArrivalNoticeInfo: Equatable {
@@ -301,6 +334,29 @@ struct SArrivalNoticeInfo: Equatable {
     var text: String = ""
     var sessionId: String = ""
     var at: Date = Date()
+    var hasRecording: Bool = false
+    var choice: String = ""
+    var stopNo: Int = 1
+    var itemCount: Int = 1
+    var isFinal: Bool = false
+}
+
+struct SLeaveInfo: Equatable {
+    var active: Bool = false
+    var phase: String = ""
+    var idx: Int = 0
+    var orderNo: String = ""
+    var remainingMs: Double = 0
+    var deadline: Date = Date()
+}
+
+struct SWaypointGroup: Identifiable, Equatable {
+    let id: Int
+    let start: Int
+    let end: Int
+    let count: Int
+    let lat: Double
+    let lng: Double
 }
 
 // MARK: - 导航引擎（AppModel 单例持有）

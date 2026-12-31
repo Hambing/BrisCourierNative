@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 路线页（P0-9 导航中锁单 / P1-13 起点策略 / P1-14 自动保存 / P1-15 手动排序与恢复默认 / P0-8 导航前置校验）
 struct RouteView: View {
@@ -15,6 +16,10 @@ struct RouteView: View {
     @State private var info = ""
     @State private var tripSaveTask: Task<Void, Never>? = nil
     @State private var loadedKey = ""
+    @State private var dragId: String? = nil
+    @State private var busySingle: String = ""
+    @State private var previewKey = ""
+    @State private var planKey = ""
 
     private var bundle: SBundle? { model.bundle }
     private var nav: NavController { model.nav }
@@ -99,6 +104,14 @@ struct RouteView: View {
 
     // MARK: - 波次切换
 
+    private func waveChipSub(_ w: SWave) -> String {
+        let state = w.hasOut ? tr("配送中", "配送中", "Out") : (w.hasAssigned ? tr("待取货", "待取貨", "To pick") : (w.hasPacking ? tr("打包中", "打包中", "Packing") : tr("已结束", "已結束", "Done")))
+        let cards = model.cards.filter { !$0.isHistoric && !$0.isFuture && (w.memberOrderNos + w.repOrderNos).contains($0.rep.orderNo) }
+        let pending = cards.filter { $0.anyAssigned && !$0.anyPacking }.count
+        if pending > 0 { return "\(state) · " + tr("待取 \(pending)", "待取 \(pending)", "\(pending) to pick") }
+        return state
+    }
+
     private var waveChips: some View {
         let p = model.p
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -112,7 +125,7 @@ struct RouteView: View {
                             Text(w.label)
                                 .font(.system(size: 12, weight: active ? .semibold : .regular))
                                 .foregroundColor(active ? .white : p.text)
-                            Text(w.hasOut ? tr("配送中", "配送中", "Out") : (w.hasAssigned ? tr("待取货", "待取貨", "To pick") : (w.hasPacking ? tr("打包中", "打包中", "Packing") : tr("已结束", "已結束", "Done"))))
+                            Text(waveChipSub(w))
                                 .font(.system(size: 10))
                                 .foregroundColor(active ? .white.opacity(0.8) : p.sub)
                         }
@@ -164,7 +177,8 @@ struct RouteView: View {
                         }
                         HStack(spacing: 6) {
                             if i == nav.idx { Pill(text: tr("当前站", "目前站", "Current"), color: p.accent) }
-                            if s.arrived { Pill(text: tr("已到达", "已到達", "Arrived"), color: p.green) }
+                            if isStopDelivered(s) { Pill(text: tr("已送达", "已送達", "Delivered"), color: p.green) }
+                            else if s.arrived { Pill(text: tr("已到达", "已到達", "Arrived"), color: p.green) }
                             if s.hold { Pill(text: tr("已暂缓", "已暫緩", "Held"), color: p.red) }
                         }
                     }
@@ -200,6 +214,13 @@ struct RouteView: View {
         }
     }
 
+    private func isStopDelivered(_ s: SNavStop) -> Bool {
+        if s.orderNo == "home" { return false }
+        let nos = s.orderNos.isEmpty ? [s.orderNo] : s.orderNos
+        let found = nos.compactMap { model.bundle?.order($0) }
+        return !found.isEmpty && found.allSatisfy { $0.isFinished }
+    }
+
     // MARK: - 常规路线视图
 
     private var normalSection: some View {
@@ -207,6 +228,9 @@ struct RouteView: View {
         return VStack(alignment: .leading, spacing: 12) {
             if !err.isEmpty { BannerView(text: err, color: p.red) }
             if !info.isEmpty { BannerView(text: info, color: p.green) }
+            if !unpickedSelected.isEmpty {
+                BannerView(text: tr("本趟还有 \(unpickedSelected.count) 包未取货：可预览路线，取货后才能点击「开始导航」。", "本趟還有 \(unpickedSelected.count) 包未取貨：可預覽路線，取貨後才能點「開始導航」。", "\(unpickedSelected.count) package(s) not picked up: you can preview the route, but pick them up before starting navigation."), color: p.accent)
+            }
 
             HStack(spacing: 8) {
                 ActionBtn(title: tr("全选", "全選", "Select all"), color: p.blue) {
@@ -318,8 +342,9 @@ struct RouteView: View {
                     }
                 }
                 Spacer()
-                // P1-15 手动调序（上移/下移）
+                // P1-15 手动调序（上移/下移）+ P1-22 长按拖拽
                 VStack(spacing: 4) {
+                    Image(systemName: "line.3.horizontal").font(.system(size: 14)).foregroundColor(p.sub)
                     Button {
                         move(c, delta: -1)
                     } label: {
@@ -336,10 +361,28 @@ struct RouteView: View {
                     .disabled(i >= total - 1)
                 }
             }
+            // P1-25 单站导航 / 地图入口
+            HStack(spacing: 8) {
+                ActionBtn(title: busySingle == c.id ? tr("打开中…", "開啟中…", "Opening…") : tr("导航", "導航", "Navigate"), color: waiting ? p.sub : p.accent, disabled: waiting || !busySingle.isEmpty) {
+                    Task { await singleNav(c) }
+                }
+                ActionBtn(title: tr("地图", "地圖", "Map"), color: p.blue) {
+                    openMap(c)
+                }
+                Spacer()
+            }
         }
         .padding(11)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(p.card))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(on ? p.accent : p.line, lineWidth: on ? 1.5 : 1))
+        .onDrag {
+            dragId = c.id
+            RouteDragContext.shared.current = c.id
+            return NSItemProvider(object: c.id as NSString)
+        }
+        .onDrop(of: [.text], delegate: RouteDropDelegate(targetId: c.id) { from, to in
+            moveCardBefore(from, to)
+        })
     }
 
     // MARK: - 数据加载 / 选择保存 / 排序
@@ -417,6 +460,49 @@ struct RouteView: View {
         }
     }
 
+    /// 拖拽排序：把 fromId 移到 toId 位置
+    private func moveCardBefore(_ fromId: String, _ toId: String) {
+        guard fromId != toId else { return }
+        var ids = waveCards.map { $0.id }
+        guard let from = ids.firstIndex(of: fromId), let to = ids.firstIndex(of: toId) else { return }
+        let moved = ids.remove(at: from)
+        ids.insert(moved, at: min(to, ids.count))
+        localOrder = ids
+        manualMode = true
+        dragId = nil
+        let key = waveKey
+        Task {
+            let ok = await model.saveTaskOrder(waveKey: key, keys: ids)
+            if !ok { err = tr("保存排序失败，请稍后重试", "儲存排序失敗，請稍後重試", "Failed to save order. Try again.") }
+        }
+    }
+
+    private func singleNav(_ c: STaskCard) async {
+        err = ""
+        info = ""
+        busySingle = c.id
+        defer { busySingle = "" }
+        let r = await nav.startSingle(card: c)
+        if r.0 {
+            model.activeTab = 2
+        } else {
+            err = r.1
+        }
+    }
+
+    private func openMap(_ c: STaskCard) {
+        var lat = 0.0, lng = 0.0
+        if let pk = c.pkg, pk.stopLat != 0 || pk.stopLng != 0 {
+            lat = pk.stopLat; lng = pk.stopLng
+        } else {
+            for m in c.members where m.destLat != 0 || m.destLng != 0 { lat = m.destLat; lng = m.destLng; break }
+        }
+        guard lat != 0 || lng != 0 else { model.fail(tr("该站点缺少地址坐标", "該站點缺少地址座標", "This stop has no coordinates")); return }
+        if let url = URL(string: "http://maps.apple.com/?ll=\(lat),\(lng)&q=\(lat),\(lng)") {
+            UIApplication.shared.open(url)
+        }
+    }
+
     private func resetDefaultOrder() async {
         err = ""
         info = ""
@@ -465,12 +551,8 @@ struct RouteView: View {
     private func previewPlan() async {
         err = ""
         info = ""
-        if !unpickedSelected.isEmpty {
-            err = tr("还有 \(unpickedSelected.count) 包未取货，取货后才能规划导航", "還有 \(unpickedSelected.count) 包未取貨，取貨後才能規劃導航", "\(unpickedSelected.count) package(s) not picked up yet.")
-            return
-        }
-        if !waitingConfirmSelected.isEmpty {
-            err = tr("有 \(waitingConfirmSelected.count) 单等待客服确认，暂不能导航", "有 \(waitingConfirmSelected.count) 單等待客服確認，暫不能導航", "\(waitingConfirmSelected.count) order(s) awaiting dispatcher confirmation cannot be navigated yet.")
+        if selectedCards.isEmpty {
+            err = tr("请先勾选要预览的站点", "請先勾選要預覽的站點", "Select stops to preview first")
             return
         }
         let pts = routePoints(selectedCards)
@@ -484,11 +566,17 @@ struct RouteView: View {
             err = tr("缺少起点坐标（未定位且未配置仓库坐标）", "缺少起點座標（未定位且未設定倉庫座標）", "Missing start point (no GPS fix and no warehouse coordinates)")
             return
         }
+        let pKey = "\(Int(fix.lat * 1000)),\(Int(fix.lng * 1000))|\(manualMode ? 1 : 0)|" + pts.map { "\($0.orderNo):\(Int($0.lat * 10000)),\(Int($0.lng * 10000))" }.joined(separator: ",")
+        if let cached = plan, planKey == pKey {
+            info = tr("已复用缓存的路线预览，共 \(cached.orderNos.count) 站", "已複用快取的路线預覽，共 \(cached.orderNos.count) 站", "Reused cached preview, \(cached.orderNos.count) stops")
+            return
+        }
         busyPlan = true
         defer { busyPlan = false }
         let r = await model.requestRoutePlan(startLat: fix.lat, startLng: fix.lng, points: pts, preserveOrder: manualMode, taskPreview: true)
         if let r = r {
             plan = r
+            planKey = pKey
             info = tr("已按\(manualMode ? "手动" : "最优")顺序生成预览，共 \(r.orderNos.count) 站", "已按\(manualMode ? "手動" : "最優")順序生成預覽，共 \(r.orderNos.count) 站", "Preview ready (\(manualMode ? "manual" : "optimal") order), \(r.orderNos.count) stops")
             if r.truncated {
                 info += tr("（部分站点超出上限未纳入）", "（部分站點超出上限未納入）", " (some stops truncated)")
@@ -501,6 +589,7 @@ struct RouteView: View {
     private func startNav() async {
         err = ""
         info = ""
+        nav.blockers = []
         let pre = precheck()
         if !pre.isEmpty {
             err = pre
@@ -508,11 +597,27 @@ struct RouteView: View {
         }
         busyNav = true
         defer { busyNav = false }
-        let r = await nav.start(waveKey: waveKey, cards: selectedCards, keepOrder: manualMode)
+        // P0-04：先进入预览（导航页确认后再正式开始），不再直接建会话
+        let r = await nav.prepare(waveKey: waveKey, cards: selectedCards, keepOrder: manualMode)
         if r.0 {
             model.activeTab = 2
         } else {
             err = r.1
         }
     }
+}
+
+private struct RouteDropDelegate: DropDelegate {
+    let targetId: String
+    let onMove: (String, String) -> Void
+    func dropEntered(info: DropInfo) {
+        onMove(dragIdentifier(), targetId)
+    }
+    private func dragIdentifier() -> String { RouteDragContext.shared.current ?? "" }
+    func performDrop(info: DropInfo) -> Bool { RouteDragContext.shared.current = nil; return true }
+}
+
+final class RouteDragContext {
+    static let shared = RouteDragContext()
+    var current: String? = nil
 }

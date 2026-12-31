@@ -221,6 +221,7 @@ struct SProofRow {
     let kind: String
     let note: String
     let createdAt: String
+    let rider: String
 }
 
 struct SWave {
@@ -308,6 +309,12 @@ final class SBundle {
     let pendingPackageCount: Int
     let pickedPackageCount: Int
     let missingPhotoPackageCount: Int
+    let historicCount: Int
+    let futureCount: Int
+    let priorityCount: Int
+    let breakEvenOrders: Int
+    let tripTargetHoursMin: Double
+    let tripTargetHoursMax: Double
     let taskState: STaskState?
     let duty: SDuty
     let session: SSessionPolicy
@@ -357,7 +364,7 @@ final class SBundle {
             let lng = jDbl(o["dest_lng"]) != 0 ? jDbl(o["dest_lng"]) : jDbl(geo["lng"])
             let order = SOrder(
                 orderNo: no,
-                packageNo: jStr(o["package_no"]),
+                packageNo: jStr(o["package_no"]).trimmingCharacters(in: .whitespacesAndNewlines),
                 status: jStr(o["status"]),
                 customerName: jStr(o["customer_name"]),
                 phone: jStr(o["phone"]),
@@ -408,7 +415,7 @@ final class SBundle {
         var pkgMap: [String: SPackage] = [:]
         for item in jArr(root["packages"]) {
             let p = jDict(item)
-            let key = jStr(p["key"])
+            let key = jStr(p["key"]).trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty { continue }
             let actions = jDict(p["actions"])
             let ps = jDict(p["proofState"])
@@ -419,13 +426,17 @@ final class SBundle {
                 let bd = jDict(b)
                 return SBlocker(code: jStr(bd["code"]), message: jStr(bd["message"]))
             }
+            // 3.5.8：待签收/待交付订单号在 proofState.pendingOrderNos，缺失回退 deliverTargetNos（与网页 proofPkgInfo 一致）
+            var pendingNos = jStrings(ps["pendingOrderNos"])
+            if pendingNos.isEmpty { pendingNos = jStrings(ps["deliverTargetNos"]) }
+            let pkgNo = jStr(p["packageNo"]).trimmingCharacters(in: .whitespacesAndNewlines)
             let pkg = SPackage(
                 key: key,
-                packageNo: jStr(p["packageNo"]),
+                packageNo: pkgNo,
                 repOrderNo: jStr(p["repOrderNo"]),
                 primaryOrderNo: jStr(p["primaryOrderNo"]),
                 orderNos: jStrings(p["orderNos"]),
-                pendingOrderNos: jStrings(p["pendingOrderNos"]),
+                pendingOrderNos: pendingNos,
                 deliverTargetNos: jStrings(ps["deliverTargetNos"]),
                 orderCount: jInt(p["orderCount"]),
                 deliveryCount: jInt(ps["deliveryCount"]),
@@ -481,7 +492,8 @@ final class SBundle {
                 orderNo: jStr(p["order_no"]).isEmpty ? jStr(p["orderNo"]) : jStr(p["order_no"]),
                 kind: jStr(p["kind"]),
                 note: jStr(p["note"]),
-                createdAt: jStr(p["created_at"]).isEmpty ? jStr(p["createdAt"]) : jStr(p["created_at"])
+                createdAt: jStr(p["created_at"]).isEmpty ? jStr(p["createdAt"]) : jStr(p["created_at"]),
+                rider: jStr(p["rider"])
             )
         }
 
@@ -510,6 +522,12 @@ final class SBundle {
         pendingPackageCount = jInt(tv["pendingPackageCount"])
         pickedPackageCount = jInt(tv["pickedPackageCount"])
         missingPhotoPackageCount = jInt(tv["missingPhotoPackageCount"])
+        historicCount = jInt(tv["historicCount"])
+        futureCount = jInt(tv["futureCount"])
+        priorityCount = jInt(tv["priorityCount"])
+        breakEvenOrders = jInt(tv["breakEvenOrders"]) > 0 ? jInt(tv["breakEvenOrders"]) : 8
+        tripTargetHoursMin = jDbl(tv["tripTargetHoursMin"]) > 0 ? jDbl(tv["tripTargetHoursMin"]) : 2.5
+        tripTargetHoursMax = jDbl(tv["tripTargetHoursMax"]) > 0 ? jDbl(tv["tripTargetHoursMax"]) : 3.0
 
         if let ts = root["taskState"] as? [String: Any] {
             taskState = STaskState(
@@ -641,6 +659,36 @@ final class SBundle {
     var missingPhotoPackages: [SPackage] {
         packages.filter { $0.isNeedsFix }
     }
+
+    /// 网页 me 页口径：签收照片 = proofs 中归属当前 rider 的行数
+    func proofRows(forRider r: String) -> [SProofRow] {
+        let who = r.trimmingCharacters(in: .whitespacesAndNewlines)
+        return proofs.filter { p in
+            if !who.isEmpty && !p.rider.isEmpty { return p.rider == who }
+            // 无 rider 字段（旧数据）回退为该订单属于当前骑手
+            return order(p.orderNo) != nil && (who.isEmpty || rider == who)
+        }
+    }
+
+    /// 网页 me 页口径：今日完成 = 全部 delivered/completed 订单数
+    var deliveredOrderCount: Int {
+        orders.filter { $0.isFinished }.count
+    }
+
+    /// 任务包是否在指定波次（任一单成员属于该波次）
+    func cardInWave(_ card: STaskCard, wave: SWave) -> Bool {
+        let members = Set(wave.memberOrderNos + wave.repOrderNos)
+        if members.isEmpty { return false }
+        return members.contains(card.rep.orderNo) || card.members.contains { members.contains($0.orderNo) }
+    }
+}
+
+extension STaskCard {
+    var anyAssigned: Bool { members.contains { $0.status == "assigned" } }
+    var anyOut: Bool { members.contains { $0.isOut } }
+    var anyPacking: Bool { members.contains { $0.status == "packing" } }
+    var allDone: Bool { !members.isEmpty && members.allSatisfy { $0.isFinished } }
+    var merged: Bool { members.count > 1 }
 }
 
 // MARK: - 简单响应解析

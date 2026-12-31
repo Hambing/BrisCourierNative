@@ -24,14 +24,17 @@ struct MainTabView: View {
             .tint(model.p.accent)
 
             // D8 测试模式悬浮球
-            if model.testMode {
+            if model.testMode || model.bundle?.isTestMode == true {
                 Button {
                     showTestInfo = true
                 } label: {
-                    VStack(spacing: 2) {
+                    VStack(spacing: 1) {
                         Text("TEST")
-                            .font(.system(size: 13, weight: .heavy))
-                        Text(tr("测试模式", "測試模式", "Test")).font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 12, weight: .heavy))
+                        Text(tr("测试模式", "測試模式", "Test")).font(.system(size: 8, weight: .semibold))
+                        if model.bundle?.isTestMode == true {
+                            Text(tr("仅测试", "僅測試", "only")).font(.system(size: 8))
+                        }
                     }
                     .foregroundColor(.white)
                     .frame(width: 54, height: 54)

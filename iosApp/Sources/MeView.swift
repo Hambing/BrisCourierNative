@@ -72,17 +72,15 @@ struct MeView: View {
                 .foregroundColor(p.text)
             infoRow(tr("代号", "代號", "Name"), model.riderName.isEmpty ? "—" : model.riderName)
             if !model.account.isEmpty {
-                infoRow(tr("账号", "帳號", "Account"), model.account)
+                infoRow(tr("账号邮箱", "帳號信箱", "Account email"), model.account)
             }
             if b?.isFixed == true {
                 infoRow(tr("类型", "類型", "Type"), tr("固定脚夫", "固定腳夫", "Fixed courier"))
-            } else if model.account.isEmpty {
-                infoRow(tr("账号", "帳號", "Account"), tr("流动脚夫", "流動腳夫", "Ad-hoc courier"))
+            } else {
+                infoRow(tr("类型", "類型", "Type"), tr("流动脚夫", "流動腳夫", "Ad-hoc courier"))
             }
-            infoRow(tr("已完成订单数", "已完成訂單數", "Completed orders"), "\(b?.allFinishedOrderCount ?? 0)")
-            infoRow(tr("签收凭证数", "簽收憑證數", "Signed proofs"), "\(b?.allSignedPhotoCount ?? 0)")
-            infoRow(tr("今日完成", "今日完成", "Completed today"), "\(b?.todayDeliveredCount ?? 0)")
-            infoRow(tr("今日签收照片", "今日簽收照片", "Signed photos today"), "\(b?.todaySignedPhotoCount ?? 0)")
+            infoRow(tr("今日完成", "今日完成", "Completed today"), "\(b?.deliveredOrderCount ?? 0)")
+            infoRow(tr("签收照片", "簽收照片", "Signed photos"), "\(b?.proofRows(forRider: model.riderName).count ?? 0)")
             infoRow(tr("待补照片包裹", "待補照片包裹", "Packages needing photos"), "\(b?.missingPhotoPackageCount ?? 0)")
             if model.proofQueueCount > 0 || model.undeliveredQueueCount > 0 {
                 infoRow(tr("待同步队列", "待同步佇列", "Pending sync"), tr("凭证 \(model.proofQueueCount) · 暂缓 \(model.undeliveredQueueCount)", "憑證 \(model.proofQueueCount) · 暫緩 \(model.undeliveredQueueCount)", "Proof \(model.proofQueueCount) · Deferred \(model.undeliveredQueueCount)"))

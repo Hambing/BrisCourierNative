@@ -151,7 +151,7 @@ final class AppModel: ObservableObject {
 
     let client: CourierClient
     let locator = LocationTracker()
-    let appVersion: String = "2.3.0"
+    let appVersion: String = "2.4.0"
 
     private var handshakeTask: Task<Void, Never>? = nil
     private var pendingTask: Task<Void, Never>? = nil
@@ -185,7 +185,7 @@ final class AppModel: ObservableObject {
         self.client = CourierClient(
             storeGet: getter,
             storePut: setter,
-            userAgent: "BRIS-CourierApp/2.3.0 (BRISNative iOS)"
+            userAgent: "BRIS-CourierApp/2.4.0 (BRISNative iOS)"
         )
         self.nav.model = self
         // NavController 的 @Published 变化转发为 AppModel 的 objectWillChange，驱动 Route/Nav 视图刷新
@@ -1042,34 +1042,50 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 测试模式候选（与网页 testPickupCandidates 一致）：cfg.testMode、非次日、无任何 packing、存在 assigned 的包裹
+    func testPickupCandidates() -> [STaskCard] {
+        guard bundle?.isTestMode == true else { return [] }
+        return cards.filter { c in !c.isFuture && !c.isHistoric && !c.anyPacking && c.anyAssigned }
+    }
+
     func pickupAll() async -> (Bool, String) {
-        let targets = cards.filter { $0.isPendingPickup && !$0.isHistoric && !$0.isFuture }
-        if targets.isEmpty { return (false, tr("没有待取货的包裹", "沒有待取貨的包裹", "No packages waiting for pickup")) }
-        var okCount = 0
-        var failCount = 0
+        let targets = testPickupCandidates()
+        if targets.isEmpty { return (false, tr("测试模式：暂无待取货包裹", "測試模式：暫無待取貨包裹", "Test mode: nothing to pick up")) }
+        var okPkg = 0
+        var okOrders = 0
+        var failPkg = 0
         var lastErr = ""
         for c in targets {
-            guard let pk = c.pkg else {
-                let r = await pickupCard(c)
-                if r.0 { okCount += 1 } else { failCount += 1; lastErr = r.1 }
-                continue
-            }
+            let pk = c.pkg
+            let pno = pk?.packageNo ?? c.rep.packageNo
+            let assigned = c.members.filter { $0.status == "assigned" }.count
             do {
-                _ = try await client.pickupCommand(packageNo: pk.packageNo, orderNo: "")
-                okCount += 1
+                if !pno.isEmpty {
+                    let r = try await client.pickupCommand(packageNo: pno, orderNo: "")
+                    let d = parseJsonDict(r.rawJson)
+                    okOrders += jInt(d["pickedCount"]) > 0 ? jInt(d["pickedCount"]) : max(1, assigned)
+                } else {
+                    let r = try await client.pickupCommand(packageNo: "", orderNo: c.rep.orderNo)
+                    let d = parseJsonDict(r.rawJson)
+                    okOrders += jInt(d["pickedCount"]) > 0 ? jInt(d["pickedCount"]) : max(1, assigned)
+                }
+                okPkg += 1
             } catch {
                 if handleCommon(error) { return (false, error.cMessage) }
-                failCount += 1
+                failPkg += 1
                 lastErr = error.cMessage
             }
         }
         await refreshBundle(silent: true)
-        var msg = tr("一键取货完成：成功 \(okCount) 包", "一鍵取貨完成：成功 \(okCount) 包", "Pickup done: \(okCount) package(s) ok")
-        if failCount > 0 {
-            msg += tr("，失败 \(failCount) 包", "，失敗 \(failCount) 包", ", \(failCount) failed")
-            if !lastErr.isEmpty { msg += "（\(lastErr)）" }
+        if okOrders > 0 || failPkg == 0 {
+            var msg = tr("已一键取货：\(okPkg) 包 / \(okOrders) 单", "已一鍵取貨：\(okPkg) 包 / \(okOrders) 單", "Picked up all: \(okPkg) pkg / \(okOrders) order(s)")
+            if failPkg > 0 {
+                msg += tr("，失败 \(failPkg) 包", "，失敗 \(failPkg) 包", " · \(failPkg) pkg failed")
+                if !lastErr.isEmpty { msg += "（\(lastErr)）" }
+            }
+            return (true, msg)
         }
-        return (okCount > 0 || failCount == 0, msg)
+        return (false, tr("一键取货失败：\(failPkg) 包，请刷新重试", "一鍵取貨失敗：\(failPkg) 包，請重新整理重試", "Pick up all failed: \(failPkg) pkg — please refresh and retry") + (lastErr.isEmpty ? "" : "（\(lastErr)）"))
     }
 
     func pickupByCode(_ code: String) async -> ScanResultInfo {
@@ -1161,12 +1177,12 @@ final class AppModel: ObservableObject {
         do {
             try await sendProofBatch(orderNo: orderNo, packageNo: packageNo, photos: photos)
             await refreshBundle(silent: true)
-            return (true, tr("凭证已补传", "憑證已補傳", "Proof uploaded"))
+            return (true, tr("已补传 \(photos.count) 张照片", "已補傳 \(photos.count) 張照片", "Uploaded \(photos.count) photo(s)"))
         } catch {
             if handleCommon(error) { return (false, error.cMessage) }
             if error.cCode == "NETWORK" || error.cRetryable {
                 enqueueProof(orderNo: orderNo, packageNo: packageNo, photos: photos)
-                return (true, tr("网络暂不可用，已加入补传队列，联网后自动上传", "網路暫不可用，已加入補傳佇列，聯網後自動上傳", "Network unavailable. Added to upload queue; will upload automatically."))
+                return (true, tr("网络暂不可用，已加入补传队列，联网后自动上传（\(photos.count) 张）", "網路暫不可用，已加入補傳佇列，聯網後自動上傳（\(photos.count) 張）", "Network unavailable. Added \(photos.count) photo(s) to upload queue."))
             }
             return (false, error.cMessage)
         }
@@ -1185,7 +1201,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - 本地补传队列（B7 失败进本地队列）
 
-    private var proofQueueKey: String { "bris_proof_queue:\(riderName)" }
+    private var proofQueueKey: String { "bris_proof_queue:\(scopeKey):\(riderName)" }
 
     private func loadProofQueue() -> [[String: Any]] {
         let s = UserDefaults.standard.string(forKey: proofQueueKey) ?? ""
@@ -1236,7 +1252,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - 未送达（B8）
 
-    private var undelivQueueKey: String { "bris_undelivered_queue:\(riderName)" }
+    private var undelivQueueKey: String { "bris_undelivered_queue:\(scopeKey):\(riderName)" }
 
     private func loadUndelivQueue() -> [String] {
         UserDefaults.standard.stringArray(forKey: undelivQueueKey) ?? []
@@ -1365,8 +1381,12 @@ final class AppModel: ObservableObject {
 
     // MARK: - 定位采集与上报（C4）
 
-    private var locSharePrefKey: String { "bris_loc_share_on:\(riderName)" }
-    private var locBufKey: String { "bris_loc_buf:\(riderName)" }
+    /// 站点 + 商户(owner) 隔离键，避免不同站点/商户同名骑手串用定位缓冲与开关
+    private var scopeKey: String {
+        "\(client.baseUrl)|\(bundle?.ownerId ?? "")"
+    }
+    private var locSharePrefKey: String { "bris_loc_share_on:\(scopeKey):\(riderName)" }
+    private var locBufKey: String { "bris_loc_buf:\(scopeKey):\(riderName)" }
 
     func restoreLocationSharing() {
         guard !riderName.isEmpty else { return }
